@@ -8,8 +8,9 @@
 //! Proven: the backup completes, the manifest is written last (mtime
 //! ordering), the consistency section names the captured repo with the
 //! real system-store version from the facade
-//! (`ShamirDb::capture_system_store_point`), the WAL segment and store
-//! files are in the snapshot, `verify_manifest` accepts the snapshot, and
+//! (`ShamirDb::capture_system_store_point`), the repo's REAL WAL segments
+//! and store files are in the snapshot, `verify_manifest` accepts the
+//! snapshot, and
 //! the source repo store is bit-identical before/after the run (R4).
 
 use std::fs;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::{ShamirDb, SystemStoreConfig};
+use shamir_query_builder::batch::durability::Durability;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write;
@@ -51,10 +53,10 @@ const RUN_WAIT: Duration = Duration::from_secs(120);
 
 /// Durable engine fixture: persistent system store under `<root>/system`,
 /// database `app`, file-backed repo `main` at `<root>/repos/main` with one
-/// table and two committed rows, flushed. Also creates the adapter's WAL
-/// sibling (`repos/main.shamirwal`) with one segment + sidecar — the
-/// engine's own WAL layout is not exposed at the facade, so the test
-/// materialises the convention the adapter documents.
+/// table and two rows committed through a REAL transactional synced batch,
+/// flushed (R4 quiescent baseline), then proven nonempty via the repo's
+/// actual recovery path (`RepoWalManager::recover`) — the WAL is never
+/// invented.
 async fn durable_engine_with_wal(root: &Path) -> Arc<ShamirDb> {
     let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
         .await
@@ -69,6 +71,8 @@ async fn durable_engine_with_wal(root: &Path) -> Arc<ShamirDb> {
     .expect("add_repo");
     let (resolver, scope) = seed_scope(&db).await;
     let mut batch = Batch::new();
+    batch.transactional();
+    batch.durability(Durability::Synced);
     batch.scopes([scope]);
     batch.insert(
         "ins_a",
@@ -89,10 +93,19 @@ async fn durable_engine_with_wal(root: &Path) -> Arc<ShamirDb> {
         .expect("insert rows");
     db.flush_all_waiting().await.expect("flush");
 
-    let wal_dir = root.join("repos/main.shamirwal");
-    fs::create_dir_all(&wal_dir).expect("wal dir");
-    fs::write(wal_dir.join("00000000.wal"), b"wal-segment-0").expect("wal segment");
-    fs::write(wal_dir.join("00000000.meta"), b"wal-meta-0").expect("wal sidecar");
+    // Verify the WAL is genuinely nonempty through the repo's actual
+    // recovery path — not by planting bytes.
+    let repo = db
+        .get_db("app")
+        .expect("db app")
+        .get_repo("main")
+        .expect("repo main");
+    let wal = repo.repo_wal().await.expect("repo wal");
+    let recovered = wal.recover().await.expect("recover the repo WAL");
+    assert!(
+        !recovered.is_empty(),
+        "the real repo WAL must carry committed entries"
+    );
     Arc::new(db)
 }
 
@@ -230,7 +243,8 @@ fn live_engine_backup_completes_manifest_last_and_verifies() {
     assert!(point.wal_position > 0, "seal position must be recorded");
     assert_eq!(point.store_dir, "repos/main");
 
-    // Snapshot contents: WAL segment (with manifest entry) + store files.
+    // Snapshot contents: the REAL WAL segment (with manifest entry) +
+    // store files.
     let wal = decoded
         .wal
         .as_ref()
@@ -240,11 +254,18 @@ fn live_engine_backup_completes_manifest_last_and_verifies() {
         Some(dir) => dir,
         None => panic!("the WAL segment must be listed in the manifest"),
     };
-    assert_eq!(alpha.segments.len(), 1, "one WAL segment captured");
-    assert!(
-        dest_dir.join(&alpha.segments[0].file).is_file(),
-        "WAL segment file present in the snapshot"
+    assert_eq!(
+        alpha.segments.len(),
+        1,
+        "one WAL segment captured under the fixture's normal rotation cap"
     );
+    for segment in &alpha.segments {
+        assert!(
+            dest_dir.join(&segment.file).is_file(),
+            "WAL segment file {} present in the snapshot",
+            segment.file
+        );
+    }
     assert!(
         fs::read_dir(dest_dir.join("repos/main"))
             .expect("store dir in snapshot")

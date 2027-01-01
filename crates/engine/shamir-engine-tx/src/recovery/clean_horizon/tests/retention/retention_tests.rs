@@ -2,6 +2,10 @@
 use shamir_query_types::{ReplicationServe, RetentionOverflow, WalCommitTier};
 #[cfg(feature = "fjall")]
 use shamir_storage::error::DbResult;
+#[cfg(feature = "fjall")]
+use shamir_types::types::record_id::RecordId;
+#[cfg(feature = "fjall")]
+use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
 
 #[cfg(feature = "fjall")]
 use crate::repo::{BoxRepoFactory, DurabilityPolicy, RepoInstance};
@@ -38,21 +42,32 @@ fn policy(cap: u64, action: RetentionOverflow) -> DurabilityPolicy {
     )
 }
 
-/// Disk-backed (fjall_raw) fixture — requires the `fjall` feature.
+#[cfg(feature = "fjall")]
+async fn open_disk_with_segment_bytes(
+    name: &str,
+    path: &std::path::Path,
+    mode: RetentionOverflow,
+    segment_bytes: u64,
+    cap: u64,
+) -> DbResult<RepoInstance> {
+    RepoInstance::from_factory_with_test_segment_bytes(
+        name.into(),
+        BoxRepoFactory::fjall_raw(path.to_path_buf()),
+        vec![TableConfig::new("t")],
+        policy(cap, mode),
+        segment_bytes,
+    )
+    .await
+}
+
+/// Disk-backed (fjall_raw) — requires the `fjall` feature.
 #[cfg(feature = "fjall")]
 async fn open_disk(
     name: &str,
     path: &std::path::Path,
     mode: RetentionOverflow,
 ) -> DbResult<RepoInstance> {
-    RepoInstance::from_factory_with_test_segment_bytes(
-        name.into(),
-        BoxRepoFactory::fjall_raw(path.to_path_buf()),
-        vec![TableConfig::new("t")],
-        policy(512, mode),
-        256,
-    )
-    .await
+    open_disk_with_segment_bytes(name, path, mode, 256, 512).await
 }
 
 /// Disk-backed (fjall_raw) fixture — requires the `fjall` feature.
@@ -303,6 +318,98 @@ async fn hybrid_wal_bypasses_retention_gate_and_checkpoint() {
     assert!(crate::tx::clean_horizon::checkpoint::checkpoint_before_truncate(&repo.core).await);
     assert_eq!(feed.clean_horizon(), initial_j);
     assert!(test_seam::take_order(&repo.core).is_empty());
+}
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn crossing_retained_segments_keep_refusal_until_safe_prefix_is_truncated() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("crossing");
+    let segment_bytes = 1_024;
+    let cap = 2 * segment_bytes;
+    let repo = open_disk_with_segment_bytes(
+        "crossing",
+        &path,
+        RetentionOverflow::RefuseWrites,
+        segment_bytes,
+        cap,
+    )
+    .await
+    .unwrap();
+    let table = repo.get_table("t").await.unwrap();
+    let wal = repo.repo_wal().await.unwrap();
+    let group = repo.wal_group().await.unwrap();
+    let mut seeded = Vec::new();
+    for batch in [[1, 3], [2, 4], [5, 6]] {
+        let entries: Vec<_> = batch
+            .into_iter()
+            .map(|version| {
+                let mut rid = [0u8; 16];
+                rid[15] = u8::try_from(version).unwrap();
+                WalEntryV2::new(
+                    wal.fresh_txn_id(),
+                    crate::repo::repo_token(repo.name()),
+                    vec![WalOpV2::Put {
+                        table_id_interned: table.table_token(),
+                        rid: RecordId(rid),
+                        body: shamir_types::types::value::InnerValue::Str("x".repeat(512))
+                            .to_bytes()
+                            .unwrap(),
+                    }],
+                )
+                .with_commit_version(version)
+            })
+            .collect();
+        wal.begin_grouped_many(entries.iter(), WalDurability::Buffered)
+            .await
+            .unwrap();
+        seeded.extend(entries);
+    }
+
+    assert_eq!(group.backup_bounds().unwrap().2, Some(1));
+    assert!(group.sealed_retained_bytes().await.unwrap() > cap);
+    assert_eq!(
+        enforce_retention(&repo.core, 0).await.unwrap(),
+        RetentionAction::Refused,
+        "the retained prefix exceeds the real retention cap"
+    );
+    assert!(repo.wal_retention_refuse_writes());
+
+    let (mut blocked, blocked_guard) = repo
+        .begin_tx(crate::tx::IsolationLevel::Snapshot)
+        .await
+        .unwrap();
+    table
+        .insert_tx(
+            &shamir_types::types::value::InnerValue::Str("blocked".into()),
+            Some(&mut blocked),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.commit_tx(blocked).await,
+        Err(crate::tx::CommitError::WalRetentionExceeded)
+    ));
+    drop(blocked_guard);
+
+    // Seeded entries are replayed into durable history before directly
+    // truncating the safe prefix; the drainer does not see these synthetic WAL entries.
+    for entry in &seeded {
+        crate::tx::replay_v2_entry(entry, &repo.core).await.unwrap();
+    }
+    repo.repo_interner().await.unwrap().persist().await.unwrap();
+    repo.flush_all_history().await.unwrap();
+
+    assert_eq!(group.truncate_below(4).await.unwrap(), 2);
+    assert_eq!(group.backup_bounds().unwrap().2, Some(5));
+    let retained = group.sealed_retained_bytes().await.unwrap();
+    assert!(retained > 0);
+    assert!(retained <= cap);
+    assert_eq!(
+        enforce_retention(&repo.core, 0).await.unwrap(),
+        RetentionAction::NoOverflow
+    );
+    assert!(!repo.wal_retention_refuse_writes());
 }
 
 /// Disk-backed (fjall_raw) — requires the `fjall` feature.

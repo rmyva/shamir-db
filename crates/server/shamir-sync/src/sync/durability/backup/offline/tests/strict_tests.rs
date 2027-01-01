@@ -12,7 +12,9 @@ use tempfile::TempDir;
 
 use super::super::copy_dir_recursive;
 use super::super::strict::{list_strict, open_strict, EntryKind};
-use crate::sync::durability::backup::{backup, restore_with_probe, MANIFEST_FILE_NAME};
+use crate::sync::durability::backup::{
+    backup, restore_with_probe, verify_manifest, MANIFEST_FILE_NAME,
+};
 #[cfg(unix)]
 use crate::sync::durability::backup::{open_source_file, resolve_source};
 
@@ -212,6 +214,85 @@ fn v1_literal_backslash_cache_names_round_trip_without_real_cache() {
     assert!(
         !target.join("cache").exists(),
         "real cache subtree stays excluded"
+    );
+}
+
+/// Offline v1 backup is a whole-tree file copy: it must retain the WAL start
+/// marker and both an already-dead and currently-live segment byte-for-byte.
+/// The fixture intentionally does not decode WAL contents; it tests the
+/// backup/verify/restore copy contract, not the WAL codec.
+#[test]
+fn v1_whole_tree_backup_verifies_and_restores_wal_marker_and_segments() {
+    let (_temp, root) = scratch();
+    let data = root.join("data");
+    let wal_dir = data.join("repos/alpha.shamirwal");
+    fs::create_dir_all(&wal_dir).expect("WAL directory");
+
+    let marker_bytes = b"opaque WAL_START marker bytes";
+    let temporary_marker_bytes = b"opaque WAL_START.tmp marker bytes";
+    let dead_segment_bytes = b"dead segment bytes: retained on disk";
+    let dead_sidecar_bytes = b"dead sidecar bytes: retained on disk";
+    let live_segment_bytes = b"live segment bytes: still replayable";
+    fs::write(wal_dir.join("WAL_START"), marker_bytes).expect("write marker");
+    fs::write(wal_dir.join("WAL_START.tmp"), temporary_marker_bytes)
+        .expect("write temporary marker");
+    fs::write(wal_dir.join("00000001.wal"), dead_segment_bytes).expect("write dead segment");
+    fs::write(wal_dir.join("00000001.meta"), dead_sidecar_bytes).expect("write dead sidecar");
+    fs::write(wal_dir.join("00000002.wal"), live_segment_bytes).expect("write live segment");
+
+    let snapshot = backup(&data, &root.join("snapshots"))
+        .expect("offline whole-tree backup")
+        .dest_dir;
+    let verified = verify_manifest(&snapshot).expect("offline snapshot verifies");
+    assert_eq!(
+        verified.files_checked, 5,
+        "marker, temporary marker, dead segment and sidecar, and live WAL are manifested"
+    );
+
+    let snapshot_wal = snapshot.join("repos/alpha.shamirwal");
+    assert_eq!(
+        fs::read(snapshot_wal.join("WAL_START")).expect("snapshot marker"),
+        marker_bytes
+    );
+    assert_eq!(
+        fs::read(snapshot_wal.join("WAL_START.tmp")).expect("snapshot temporary marker"),
+        temporary_marker_bytes
+    );
+    assert_eq!(
+        fs::read(snapshot_wal.join("00000001.wal")).expect("snapshot dead segment"),
+        dead_segment_bytes
+    );
+    assert_eq!(
+        fs::read(snapshot_wal.join("00000001.meta")).expect("snapshot dead sidecar"),
+        dead_sidecar_bytes
+    );
+    assert_eq!(
+        fs::read(snapshot_wal.join("00000002.wal")).expect("snapshot live segment"),
+        live_segment_bytes
+    );
+
+    let restored = root.join("restored");
+    restore_with_probe(&snapshot, &restored, true, |_| Ok(())).expect("restore v1 snapshot");
+    let restored_wal = restored.join("repos/alpha.shamirwal");
+    assert_eq!(
+        fs::read(restored_wal.join("WAL_START")).expect("restored marker"),
+        marker_bytes
+    );
+    assert_eq!(
+        fs::read(restored_wal.join("WAL_START.tmp")).expect("restored temporary marker"),
+        temporary_marker_bytes
+    );
+    assert_eq!(
+        fs::read(restored_wal.join("00000001.wal")).expect("restored dead segment"),
+        dead_segment_bytes
+    );
+    assert_eq!(
+        fs::read(restored_wal.join("00000001.meta")).expect("restored dead sidecar"),
+        dead_sidecar_bytes
+    );
+    assert_eq!(
+        fs::read(restored_wal.join("00000002.wal")).expect("restored live segment"),
+        live_segment_bytes
     );
 }
 

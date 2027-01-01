@@ -10,6 +10,7 @@ use super::super::copy_types::CopyError;
 use super::super::progress::CancelFlag;
 #[cfg(test)]
 use super::test_seams;
+use super::wal_filter::{wal_start_without_floor, WalScope};
 use super::SealGate;
 use crate::sync::durability::audit_chain_files::is_audit_log_file_name;
 
@@ -33,6 +34,14 @@ const SKIP_FILE_NAMES: &[&str] = &["lock", ".shamir.lock"];
 /// `skip_top_level_dirs`, top-level files named in `skip_top_level_files`,
 /// any non-regular entry, and files named in [`SKIP_FILE_NAMES`]
 /// (`.shamir.lock` and `lock` — runtime lock artifacts, see above).
+/// In a WAL scope ([`WalScope`]), WAL_START markers and canonical
+/// sequence files below the captured bound are excluded before metadata
+/// access — with an UNKNOWN bound (a legacy capture, `None`) only the
+/// markers themselves are stripped; a directory whose `WAL_START`
+/// marker is present while the bound is unknown is REFUSED (the
+/// [`wal_start_without_floor`] predicate, shared by the system WAL
+/// directory and a declared repository WAL root), because stripping
+/// would copy obsolete files.
 /// Top-level audit chain files are skipped when `skip_audit_files` is set
 /// (phase 1 of the data-directory pass, run by `copy_engine`). Raw directory
 /// entries are enumerated and sorted before per-entry metadata checks. With a
@@ -55,11 +64,13 @@ pub(super) fn list_files(
     source_root: &Path,
     skip_top_level_dirs: &[&str],
     skip_top_level_files: &[&str],
+    (exclude_dirs, wal_scope): (&[PathBuf], &WalScope),
     cancel: &CancelFlag,
     gate: Option<&SealGate>,
     skip_audit_files: bool,
 ) -> Result<Vec<PathBuf>, CopyError> {
     let mut out = Vec::new();
+    let system_wal_dir = source_root.join("shamir_db_meta.redb.shamirwal");
     let mut stack = vec![source_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if let Some(gate) = gate {
@@ -103,7 +114,38 @@ pub(super) fn list_files(
             }
         }
         entries.sort();
+        // One common WAL predicate for the system WAL directory and a
+        // declared repository WAL root, checked at DIRECT LISTING time —
+        // before any per-entry metadata access: an unknown floor plus a
+        // present WAL_START marker is a refusal, not a silent strip.
+        let wal_floor = wal_scope.floor();
+        let wal_dir_here = wal_scope.matches_dir(&dir, source_root, &system_wal_dir);
+        if wal_dir_here && wal_start_without_floor(wal_floor, &entries) {
+            return Err(CopyError::Io {
+                path: dir.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "WAL first-live bound unavailable while WAL_START marker exists",
+                ),
+            });
+        }
         for entry in entries {
+            if exclude_dirs
+                .iter()
+                .any(|excluded| entry.starts_with(excluded))
+            {
+                continue;
+            }
+            // Scope check at direct listing, before metadata: the WAL
+            // skip rules name files, not directories, so they run at the
+            // directory level the scope governs.
+            if wal_dir_here
+                && entry
+                    .file_name()
+                    .is_some_and(|name| super::wal_filter::skip_wal_entry(name, wal_floor))
+            {
+                continue;
+            }
             if let Some(gate) = gate {
                 // Budget checked between individual directory entries.
                 gate.check(cancel)?;

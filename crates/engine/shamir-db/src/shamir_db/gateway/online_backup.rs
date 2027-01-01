@@ -25,6 +25,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use shamir_types::types::value::QueryValue;
 
+use crate::engine::repo::repo_instance::TruncationPinGuard;
 use crate::{DbResult, ShamirDb};
 
 /// Failure causes of a node-local online-backup admin op. Each variant maps
@@ -102,6 +103,19 @@ impl ShamirDb {
             .read()
             .expect("online backup port lock poisoned")
             .clone()
+    }
+
+    /// Pin the SYSTEM repository's WAL from floor 0 and report its first
+    /// retained segment, when the system WAL is file-backed.
+    pub async fn pin_system_wal_for_backup(&self) -> DbResult<(TruncationPinGuard, Option<u64>)> {
+        let repo = self.system_store().system_repo()?;
+        let guard = repo.acquire_truncation_pin(0).await?;
+        let first = repo
+            .wal_group()
+            .await?
+            .backup_bounds()
+            .map(|bounds| bounds.0);
+        Ok((guard, first))
     }
 
     /// Capture point of the SYSTEM repository (the system store's own

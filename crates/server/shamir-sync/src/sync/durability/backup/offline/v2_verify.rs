@@ -199,6 +199,14 @@ pub(super) fn verify_decoded_manifest_v2(
     let mut total_bytes = 0u64;
     for entry in &decoded.files {
         reject_canonical_v2_manifest_path(&entry.path)?;
+        if matches!(&decoded.kind, BackupKind::Online)
+            && is_online_wal_start_marker_path(&entry.path, decoded.wal.as_ref())
+        {
+            return Err(BackupError::ManifestInvalid(format!(
+                "WAL start marker {} is present in an online WAL directory",
+                entry.path
+            )));
+        }
         if accounted.contains(&entry.path) {
             return Err(BackupError::DuplicateManifestEntry(entry.path.clone()));
         }
@@ -276,6 +284,18 @@ pub(super) fn verify_decoded_manifest_v2(
                 .consistency
                 .as_ref()
                 .and_then(|consistency| consistency.per_repo.get(&dir.repo));
+            // An uncaptured repo (listed dir without a consistency point,
+            // while a consistency section exists) must refuse BEFORE any
+            // sequence judgement for that dir — the legacy
+            // `first_segment = 0` fallback would otherwise invent an
+            // expectation for a repo the manifest never recorded. The
+            // bijection pass below relies on this: by then every listed
+            // repo is captured, so its lookup cannot miss.
+            if decoded.consistency.is_some() && point.is_none() {
+                return Err(BackupError::WalListingForUncapturedRepo {
+                    repo: dir.repo.clone(),
+                });
+            }
             let expected_first = point.and_then(|point| point.first_segment).unwrap_or(0);
             if point.is_some_and(|point| {
                 point.journal_from.is_some_and(|from| {
@@ -376,6 +396,12 @@ pub(super) fn verify_decoded_manifest_v2(
             };
             for (name, _) in disk_entries {
                 let name = name.to_string_lossy().into_owned();
+                if is_wal_start_marker_name(&name) {
+                    return Err(BackupError::ManifestInvalid(format!(
+                        "WAL start marker {name} is present in declared WAL directory {}",
+                        dir.dir
+                    )));
+                }
                 if !declared_wal_names.contains(&name) && is_numeric_wal_file_name(&name) {
                     return Err(BackupError::UndeclaredWalFile {
                         dir: dir.dir.clone(),
@@ -393,14 +419,10 @@ pub(super) fn verify_decoded_manifest_v2(
         // carries both).
         if let Some(consistency) = &decoded.consistency {
             for dir in &wal.dirs {
-                let point = match consistency.per_repo.get(&dir.repo) {
-                    Some(point) => point,
-                    None => {
-                        return Err(BackupError::WalListingForUncapturedRepo {
-                            repo: dir.repo.clone(),
-                        });
-                    }
-                };
+                // Uncaptured repos were already refused per-dir above,
+                // before any sequence judgement; every listed repo is
+                // captured here, so the lookup cannot miss.
+                let point = &consistency.per_repo[&dir.repo];
                 let expected = format!("{}.shamirwal", point.store_dir);
                 if dir.dir != expected {
                     return Err(BackupError::WalListingPathMismatch {
@@ -551,6 +573,36 @@ fn reject_canonical_v2_manifest_path(entry_path: &str) -> Result<(), BackupError
         }
     }
     Ok(())
+}
+
+/// Match the WAL's fixed control names, including case aliases on the
+/// case-insensitive filesystems used by Windows and macOS.
+fn is_wal_start_marker_name(name: &str) -> bool {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        name.eq_ignore_ascii_case("WAL_START") || name.eq_ignore_ascii_case("WAL_START.tmp")
+    } else {
+        name == "WAL_START" || name == "WAL_START.tmp"
+    }
+}
+
+/// Match either a listed repository WAL directory or the separately pinned
+/// system WAL directory. The latter is inventory-only, not in `wal.dirs`.
+fn is_online_wal_start_marker_path(path: &str, wal: Option<&online_manifest::WalSection>) -> bool {
+    let Some((dir, name)) = path.rsplit_once('/') else {
+        return false;
+    };
+    if !is_wal_start_marker_name(name) {
+        return false;
+    }
+    let same_name = |actual: &str, expected: &str| {
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            actual.eq_ignore_ascii_case(expected)
+        } else {
+            actual == expected
+        }
+    };
+    same_name(dir, "shamir_db_meta.redb.shamirwal")
+        || wal.is_some_and(|wal| wal.dirs.iter().any(|listed| same_name(dir, &listed.dir)))
 }
 
 /// `NNNNNNNN.wal`-style name: a nonempty all-digit stem with the `.wal`

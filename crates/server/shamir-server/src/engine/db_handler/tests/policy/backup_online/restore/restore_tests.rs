@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use shamir_db::engine::db_instance::replay_to::{ReplayScopeError, ReplayToError};
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
@@ -56,8 +57,15 @@ use shamir_query_types::write::DVal;
 use shamir_test_diag::FlakeGuard;
 
 use super::fixture::{on_big_stack, Fixture};
+use crate::backup_online::registry::production_seal_cap;
+use crate::backup_online::{EngineBackupPort, PortRunState};
+use crate::sync::durability::backup::online::copy_engine::CopyOptions;
 use crate::sync::durability::backup::online::manifest;
-use crate::sync::durability::backup::restore::{restore_with_probe, RestoreError, RestoreReport};
+use crate::sync::durability::backup::online::progress::{BackupProgress, CancelFlag};
+use crate::sync::durability::backup::online::protocol::run_online_backup;
+use crate::sync::durability::backup::{
+    restore_with_probe, verify_manifest, RestoreError, RestoreReport,
+};
 
 const SYSTEM_DIR: &str = "shamir_db_meta.redb";
 
@@ -503,6 +511,160 @@ fn captured_orphan_wal_is_replayed_strictly_on_tampered_point() {
         assert_clean_refusal(&fixture);
         guard.mark("refusal-cleanup-verified");
 
+        drop(fixture);
+    })
+    .expect("test thread");
+}
+
+#[test]
+fn production_online_backup_omits_wal_start_and_dead_prefix_then_restores() {
+    on_big_stack(|| {
+        let fixture = Fixture::new_with_tiny_wal();
+        let repo = fixture
+            .db
+            .get_db("app")
+            .expect("app database")
+            .get_repo("main")
+            .expect("main repo");
+        let gate = fixture
+            .runtime
+            .block_on(super::fixture::bounded("tx gate", repo.tx_gate()))
+            .expect("tx gate");
+        let wal = fixture
+            .runtime
+            .block_on(super::fixture::bounded("repo WAL", repo.repo_wal()))
+            .expect("repo WAL");
+        let initial_pin = fixture
+            .runtime
+            .block_on(super::fixture::bounded(
+                "initial truncate pin",
+                repo.acquire_truncation_pin(0),
+            ))
+            .expect("initial truncate pin");
+        fixture.insert_probe_row("clean_a");
+        fixture.insert_probe_row("clean_b");
+        fixture.insert_probe_row("clean_c");
+
+        let latest_floor = gate.last_committed();
+        let keep_latest = fixture
+            .runtime
+            .block_on(super::fixture::bounded(
+                "retain latest WAL version",
+                repo.acquire_truncation_pin(latest_floor),
+            ))
+            .expect("retain latest WAL version");
+        drop(initial_pin);
+        fixture
+            .runtime
+            .block_on(super::fixture::bounded(
+                "publish real WAL start and clean prefix",
+                async {
+                    let _ = wal.recover().await?;
+                    repo.drainer().drain_all(repo.core()).await?;
+                    Ok::<(), DbError>(())
+                },
+            ))
+            .expect("real WAL cleanup");
+        let (first_live, active, _) = fixture
+            .runtime
+            .block_on(super::fixture::bounded("WAL backup bounds", async {
+                Ok::<_, DbError>(repo.wal_group().await?.backup_bounds())
+            }))
+            .expect("WAL backup bounds")
+            .expect("file-backed WAL bounds");
+        assert!(first_live > 0, "cleanup must advance the live WAL start");
+        assert!(
+            first_live < active,
+            "tiny segments must leave a live suffix"
+        );
+
+        let wal_dir = fixture.repo_wal_dir();
+        assert!(
+            wal_dir.join("WAL_START").is_file(),
+            "truncate must install the real marker"
+        );
+        let obsolete = first_live - 1;
+        let obsolete_stem = format!("{obsolete:08}");
+        let obsolete_wal = wal_dir.join(format!("{obsolete_stem}.wal"));
+        let obsolete_meta = wal_dir.join(format!("{obsolete_stem}.meta"));
+        assert!(
+            !obsolete_wal.exists(),
+            "cleanup removed the obsolete WAL first"
+        );
+        assert!(
+            !obsolete_meta.exists(),
+            "cleanup removed the obsolete sidecar first"
+        );
+        fs::write(&obsolete_wal, b"corrupt obsolete WAL").expect("re-create dead WAL");
+        fs::write(&obsolete_meta, b"corrupt obsolete sidecar").expect("re-create dead sidecar");
+        fs::write(wal_dir.join("WAL_START.tmp"), b"interrupted marker bytes")
+            .expect("re-create marker temp");
+        let sealed_rows = fixture.probe_rows();
+
+        let run_state = Arc::new(PortRunState::new());
+        let port = EngineBackupPort::new(
+            Arc::clone(&fixture.db),
+            fixture.workspace.clone(),
+            fixture.runtime.handle().clone(),
+            run_state,
+        );
+        let report = run_online_backup(
+            &port,
+            &fixture.workspace,
+            &fixture.dest_root,
+            &CancelFlag::default(),
+            &mut BackupProgress::new(),
+            &CopyOptions::default(),
+            &production_seal_cap(),
+        )
+        .expect("production online backup");
+        drop(keep_latest);
+        verify_manifest(&report.dest_dir).expect("production snapshot verifies");
+        let raw = fs::read_to_string(report.dest_dir.join("manifest.json")).expect("manifest");
+        let decoded = manifest::decode(&raw).expect("decode manifest");
+        let point = decoded
+            .consistency
+            .expect("online consistency")
+            .per_repo
+            .get("app/main")
+            .cloned()
+            .expect("captured repo point");
+        assert_eq!(point.first_segment, Some(first_live));
+        assert!(point.first_segment.unwrap_or_default() > 0);
+
+        let copied_wal = report.dest_dir.join("repos/main.shamirwal");
+        assert!(
+            !copied_wal.join("WAL_START").exists(),
+            "marker is not WAL payload"
+        );
+        assert!(
+            !copied_wal.join("WAL_START.tmp").exists(),
+            "interrupted marker temp is not WAL payload"
+        );
+        assert!(
+            !copied_wal.join(format!("{obsolete_stem}.wal")).exists(),
+            "dead WAL below first_segment is excluded"
+        );
+        assert!(
+            !copied_wal.join(format!("{obsolete_stem}.meta")).exists(),
+            "dead sidecar below first_segment is excluded"
+        );
+
+        let restore =
+            restore_with_probe(&report.dest_dir, &fixture.target_data_dir(), false, |_| {
+                panic!("legacy liveness probe must not run for an online snapshot");
+            })
+            .expect("restore production snapshot");
+        assert!(restore.files_restored > 0);
+        assert_eq!(
+            boot_probe_rows(&fixture),
+            sealed_rows,
+            "live data restores intact"
+        );
+        drop(port);
+        drop(gate);
+        drop(wal);
+        drop(repo);
         drop(fixture);
     })
     .expect("test thread");

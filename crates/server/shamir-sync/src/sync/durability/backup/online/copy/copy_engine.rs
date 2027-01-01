@@ -5,7 +5,7 @@
 //! created atomically by the protocol (step A), never here.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
@@ -14,27 +14,24 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::manifest::{self, BACKUP_META_FILE_NAME};
+use self::wal_filter::{AuditFiles, PassRules, WalScope};
+use super::manifest;
 use super::progress::CancelFlag;
 use super::protocol::SealRecopyCap;
-use crate::sync::durability::audit_chain_files::{
-    audit_capture_is_stable, list_audit_files, AUDIT_CAPTURE_ROUNDS,
-};
-use crate::sync::durability::backup::MANIFEST_FILE_NAME;
+use crate::sync::durability::audit_chain_files::list_audit_files;
 
-use self::audit_rounds::{
-    active_log_reappearance_is_unsafe, destination_archive_names, unlisted_destination_audit_file,
-    UnlistedAudit, ACTIVE_REOPEN_ROUNDS,
-};
 use self::list_files::list_files;
+pub(crate) use self::wal_filter::run_wal_copy_pass;
 pub use super::copy_types::{CopiedFile, CopyError, CopyOptions, CopyPassResult};
 
-/// The pre-publication destination guard of the data-directory pass.
+/// Pre-publication destination audit guard (sibling module).
 #[path = "audit_rounds.rs"]
 mod audit_rounds;
 /// The deterministic listing of a pass (sibling file).
 #[path = "list_files.rs"]
 mod list_files;
+#[path = "wal_filter.rs"]
+mod wal_filter;
 
 /// Fixed reused buffer for streaming copies and hashes.
 const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
@@ -394,6 +391,7 @@ pub fn run_copy_pass(
             audit_files: AuditFiles::InOrder,
             defines_snapshot: false,
             exclude_dirs,
+            wal_scope: WalScope::Ordinary,
             cancel,
             options,
             gate: None,
@@ -402,65 +400,8 @@ pub fn run_copy_pass(
     )
 }
 
-/// Data-dir pass: everything outside `exclude_dirs`, skipping the private
-/// `cache` subtree and manifest files, in TWO phases.
-///
-/// Phase 1 captures every other pass file, including `audit_checkpoint/` and
-/// `server_meta/`, but not `audit.log` or its rotation archives. Phase 2 lists
-/// and captures the audit chain only after phase 1, archives in ascending name
-/// order before the active log. This ordering ensures anchors only name bytes
-/// already durable and present before phase 2's listing: checkpoint flushes
-/// before writing its row; rotation fsyncs, renames, reopens, dir-syncs, then
-/// persists both anchors. The log is append-only and rotation only adds an
-/// archive. Thus phase 2 sees bytes covered by captured anchors, including an
-/// archive created between phase 1 listing and anchor capture. A single early
-/// listing could miss that archive.
-///
-/// Phase 2 re-lists after each capture and repeats if an archive appeared;
-/// each round recopies every listed file because rotation can move active-log
-/// bytes into a new archive. There are at most four unstable rounds plus three
-/// confirmed active-log reopen attempts: seven capture rounds per pass, a
-/// count bound, not a time bound. A stable round completes only if the
-/// destination has no unlisted audit file, except an eligible active-log-only
-/// leftover can trigger reopen. Exhausting unstable rounds fails with typed
-/// [`CopyError::AuditFilesUnstable`]. The manifest describes the accepted
-/// round; counters include work across all rounds, including retries.
-/// NOTHING is deleted from the destination. An uncaptured reserved audit file
-/// from an earlier round or pass yields typed, path-free
-/// [`CopyError::AuditArchiveLost`] before manifest write. An unlisted archive
-/// always refuses, even with an active-log leftover. That leftover is
-/// retryable only if the accepted round proves a new archive since the prior
-/// stable listing; same-name replacement alone is insufficient. A new archive
-/// name does not prove chain continuity. Phase-1 anchors may name those bytes,
-/// and inventory self-verification would also refuse. Cleanup only attempts
-/// to remove the whole run directory; removal can fail and leave it behind.
-/// A later eligible scheduler tick may start a fresh run; same-run retry is
-/// not guaranteed. A source vanishing during corrective re-copy or re-hash is
-/// MISSING for that round: rotation moved the active log to a new archive,
-/// which stability checking re-lists for the next round. Other passes still
-/// fail with typed I/O errors for vanished sources.
-///
-/// Retention may delete an archive between listing and copy; a vanished file
-/// is excluded like any deleted source. A retained archive captured by the
-/// accepted round does not trigger `AuditArchiveLost`. Unsupported active-log
-/// reappearance can trigger it without a leftover copy: the reappearance guard
-/// runs before the leftover scan. Retention never removes the newest
-/// archive, which alone can hold the tail of a just-persisted anchor. A needed
-/// prefix already gone before capture remains the documented limit; boot
-/// validates the saved anchor against the copied chain.
-///
-/// KNOWN LIMIT: live `server_meta` is copied file by file in phase 1, outside
-/// every seal, and is not a consistent-point snapshot. The copier's hash, size,
-/// and inventory self-check never opens the store. Phase F validation runs via
-/// `OnlineBackupPort::validate_copied_data_dir`, whose default is a no-op and
-/// which only the server adapter implements. That adapter opens a disposable
-/// clone covering copied `server_meta`, the `audit_checkpoint` store and copied
-/// audit files, then validates the copied anchor against the copied audit chain
-/// before publication; this can detect a mixed image, but cannot recover missing
-/// source bytes. The copier itself does not repair, validate, or delete files;
-/// boot remains the last resort for copies made without the hook, including older
-/// servers and manual copies.
-/// [`CopyError::AuditArchiveLost`] guards audit files only.
+/// Kept for the existing copy tests; protocol callers pass the pinned floor.
+#[cfg(test)]
 pub(super) fn run_data_dir_copy_pass(
     source_root: &Path,
     dest_root: &Path,
@@ -469,166 +410,35 @@ pub(super) fn run_data_dir_copy_pass(
     cancel: &CancelFlag,
     options: &CopyOptions,
 ) -> Result<CopyPassResult, CopyError> {
-    let rules = PassRules {
-        skip_top_level_dirs: &["cache"],
-        skip_top_level_files: &[MANIFEST_FILE_NAME, BACKUP_META_FILE_NAME],
-        audit_files: AuditFiles::AfterAnchor,
-        defines_snapshot,
+    run_data_dir_copy_pass_with_system_wal_first(
+        source_root,
+        dest_root,
         exclude_dirs,
+        defines_snapshot,
+        None,
         cancel,
         options,
-        gate: None,
-        preauth: &BTreeMap::new(),
-    };
-    // Phase 1: every other file, both anchor stores included.
-    let mut result = run_copy_pass_inner(source_root, dest_root, &rules)?;
-    // Phase 2: the audit chain files, listed only now. Two BOUNDED budgets
-    // drive the loop: unstable rounds (an archive keeps appearing) and the
-    // rotation window's reopen attempts (the active name is absent between the
-    // appender's rename and its immediate reopen).
-    let mut unstable_rounds = 0usize;
-    let mut reopen_attempts = 0usize;
-    // Preserve the pass-entry destination archive set: pass D may have copied
-    // archives that pass E's first stable round must compare against when
-    // proving a genuine rotation behind a stale destination active log.
-    let mut previous_stable_archives = Some(destination_archive_names(dest_root, cancel)?);
-    // Retain rotation evidence across the rename-to-reopen window: the archive
-    // may be observed in the stable round that still omits audit.log, while the
-    // active log reappears only in the following stable round.
-    let mut reopen_archive_evidence = false;
-    // Track the active-log presence of each stable source listing separately
-    // from the destination archive baseline: a same-name active file can
-    // reappear with replacement bytes and no archive evidence.
-    let mut previous_stable_active_present: Option<bool> = None;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(CopyError::Cancelled);
-        }
-        let audit = run_copy_pass_inner(
-            source_root,
-            dest_root,
-            &PassRules {
-                audit_files: AuditFiles::Only,
-                // The next round captures an unsettled log again.
-                defines_snapshot: false,
-                ..rules
-            },
-        )?;
-        // The audit phase's counters include work from every capture round,
-        // including unstable rounds and rounds followed by a retry: a source
-        // that vanishes inside one round's corrective re-copy is counted
-        // missing in that round, even when a later accepted round defines the
-        // snapshot.
-        let round_archives: BTreeSet<String> = audit
-            .files
-            .iter()
-            .filter(|file| file.rel_path != "audit.log")
-            .map(|file| file.rel_path.clone())
-            .collect();
-        result.changed_files += audit.changed_files;
-        result.missing_files += audit.missing_files;
-        let settled = audit.unsettled_files == 0 || !defines_snapshot;
-        if settled && audit_capture_is_stable(source_root, &audit, cancel)? {
-            let current_active_present =
-                audit.files.iter().any(|file| file.rel_path == "audit.log");
-            let saw_new_archive = previous_stable_archives.as_ref().is_some_and(|previous| {
-                round_archives
-                    .iter()
-                    .any(|archive| !previous.contains(archive))
-            });
-            if active_log_reappearance_is_unsafe(
-                previous_stable_active_present,
-                current_active_present,
-                reopen_archive_evidence,
-            ) {
-                if cancel.is_cancelled() {
-                    return Err(CopyError::Cancelled);
-                }
-                return Err(CopyError::AuditArchiveLost);
-            }
-            previous_stable_archives = Some(round_archives);
-            previous_stable_active_present = Some(current_active_present);
-            // Nothing is deleted from the destination: a reserved audit name
-            // this round did not capture — copied by pass D or by an earlier
-            // unstable round — refuses the pass before the manifest exists.
-            if cancel.is_cancelled() {
-                return Err(CopyError::Cancelled);
-            }
-            match unlisted_destination_audit_file(dest_root, &audit.files, cancel)? {
-                None => {
-                    if cancel.is_cancelled() {
-                        return Err(CopyError::Cancelled);
-                    }
-                    result.files.extend(audit.files);
-                    return Ok(result);
-                }
-                Some(UnlistedAudit::Archive) => {
-                    if cancel.is_cancelled() {
-                        return Err(CopyError::Cancelled);
-                    }
-                    return Err(CopyError::AuditArchiveLost);
-                }
-                Some(UnlistedAudit::ActiveLog) => {
-                    // Give the active name a bounded chance to reopen, even
-                    // without archive evidence. Evidence is accumulated only
-                    // from rounds in which the active name remains missing;
-                    // the transition guard rejects an unsupported reappearance.
-                    reopen_archive_evidence |= saw_new_archive;
-                    reopen_attempts += 1;
-                    if reopen_attempts > ACTIVE_REOPEN_ROUNDS {
-                        if cancel.is_cancelled() {
-                            return Err(CopyError::Cancelled);
-                        }
-                        return Err(CopyError::AuditArchiveLost);
-                    }
-                    if cancel.is_cancelled() {
-                        return Err(CopyError::Cancelled);
-                    }
-                    continue;
-                }
-            }
-        }
-        unstable_rounds += 1;
-        if unstable_rounds >= AUDIT_CAPTURE_ROUNDS {
-            if cancel.is_cancelled() {
-                return Err(CopyError::Cancelled);
-            }
-            return Err(CopyError::AuditFilesUnstable {
-                rounds: AUDIT_CAPTURE_ROUNDS,
-            });
-        }
-    }
+    )
 }
 
-/// How one pass treats the audit chain files of its source root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuditFiles {
-    /// Ordinary pass (repo, WAL, gated re-copy): audit files are captured
-    /// with everything else, in sorted order.
-    InOrder,
-    /// Data-directory phase 1: the audit chain files are left to phase 2,
-    /// which runs only after this pass has captured every anchor store.
-    AfterAnchor,
-    /// Data-directory phase 2: the audit chain files ARE the listing,
-    /// archives first and the active log last.
-    Only,
-}
-
-/// Engine-internal pass rules shared by the copy loops (keeps argument
-/// lists short).
-struct PassRules<'a> {
-    skip_top_level_dirs: &'a [&'a str],
-    skip_top_level_files: &'a [&'a str],
-    exclude_dirs: &'a [PathBuf],
-    cancel: &'a CancelFlag,
-    options: &'a CopyOptions,
-    gate: Option<&'a SealGate>,
-    preauth: &'a BTreeMap<String, (String, u64)>,
-    /// Which audit chain files this pass captures (see [`AuditFiles`]).
-    audit_files: AuditFiles,
-    /// Whether this pass defines the snapshot. A live pass runs under writers
-    /// and is repeated later, so a file that keeps changing is no failure there.
+pub(super) fn run_data_dir_copy_pass_with_system_wal_first(
+    source_root: &Path,
+    dest_root: &Path,
+    exclude_dirs: &[PathBuf],
     defines_snapshot: bool,
+    system_wal_first: Option<u64>,
+    cancel: &CancelFlag,
+    options: &CopyOptions,
+) -> Result<CopyPassResult, CopyError> {
+    wal_filter::run_data_dir_copy_pass(
+        source_root,
+        dest_root,
+        exclude_dirs,
+        defines_snapshot,
+        system_wal_first,
+        cancel,
+        options,
+    )
 }
 
 /// Same pass, GATED and INCREMENTAL (seal re-copy): `gate` bounds the
@@ -662,6 +472,7 @@ pub(crate) fn run_copy_pass_gated(
             audit_files: AuditFiles::InOrder,
             defines_snapshot: true,
             exclude_dirs: &[],
+            wal_scope: WalScope::Ordinary,
             cancel,
             options,
             gate: Some(gate),
@@ -691,7 +502,15 @@ pub(crate) fn authenticate_dest(
     {
         return Ok(BTreeMap::new());
     }
-    let listing = list_files(dest_root, &[], &[], cancel, gate, false)?;
+    let listing = list_files(
+        dest_root,
+        &[],
+        &[],
+        (&[], &WalScope::Ordinary),
+        cancel,
+        gate,
+        false,
+    )?;
     let mut out = BTreeMap::new();
     for path in listing {
         if let Some(gate) = gate {
@@ -726,12 +545,11 @@ fn run_copy_pass_inner(
                 source_root,
                 rules.skip_top_level_dirs,
                 rules.skip_top_level_files,
+                (rules.exclude_dirs, &rules.wal_scope),
                 rules.cancel,
                 rules.gate,
                 true,
             )?;
-            // Test-only seam: the pass listing is fixed and it names no
-            // audit chain file; the anchor stores are captured from here on.
             #[cfg(test)]
             test_seams::fire_after_listing(source_root);
             listing
@@ -740,6 +558,7 @@ fn run_copy_pass_inner(
             source_root,
             rules.skip_top_level_dirs,
             rules.skip_top_level_files,
+            (rules.exclude_dirs, &rules.wal_scope),
             rules.cancel,
             rules.gate,
             false,

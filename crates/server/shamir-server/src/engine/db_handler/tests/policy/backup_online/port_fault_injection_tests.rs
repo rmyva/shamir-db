@@ -26,6 +26,7 @@ use crate::sync::durability::backup::online::protocol::{
 use crate::sync::durability::backup::online::wal_capture::{
     CapturedPoint, OnlineBackupPort, PortError, RepoSource,
 };
+use crate::sync::durability::backup::verify_manifest;
 use shamir_wal::{SegmentSet, WalEntryV2};
 
 /// Unique per-test fixture root: a fresh empty tempdir, deleted when the
@@ -228,6 +229,10 @@ impl OnlineBackupPort for FaultPort {
         Ok(7)
     }
 
+    fn system_wal_first(&self) -> Option<u64> {
+        Some(2)
+    }
+
     fn seal_point(&self, repo: &str) -> Result<CapturedPoint, PortError> {
         self.events
             .lock()
@@ -340,6 +345,155 @@ fn wal_preflight_accepts_complete_journal_range() {
     let report = run(&port, &source, &to).expect("complete journal range must succeed");
 
     assert!(report.dest_dir.join("manifest.json").is_file());
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
+}
+
+/// Writer system-catalogue WAL filtering honors the capture-time first-live
+/// segment, omitting control markers and stale segment bytes from the snapshot.
+#[test]
+fn writer_filters_system_wal_below_captured_first_segment() {
+    const LIVE_WAL: &[u8] = b"live-system-wal-2";
+    let source = temp_root("system_wal_filter_source");
+    let to = temp_root("system_wal_filter_to");
+    FaultPort::seed_source(&source, &["alpha"]);
+    let system_wal = source.join("shamir_db_meta.redb.shamirwal");
+    write_file(&system_wal.join("WAL_START"), b"start=2");
+    write_file(&system_wal.join("WAL_START.tmp"), b"partial-start");
+    write_file(&system_wal.join("00000001.wal"), b"stale-system-wal");
+    write_file(&system_wal.join("00000001.meta"), b"stale-system-meta");
+    write_file(&system_wal.join("00000002.wal"), LIVE_WAL);
+    let port = FaultPort::single_repo(&source);
+
+    let report = run(&port, &source, &to).expect("system WAL filter backup");
+    let snapshot_wal = report.dest_dir.join("shamir_db_meta.redb.shamirwal");
+
+    for excluded in [
+        "WAL_START",
+        "WAL_START.tmp",
+        "00000001.wal",
+        "00000001.meta",
+    ] {
+        assert!(
+            !snapshot_wal.join(excluded).exists(),
+            "snapshot must omit {excluded}"
+        );
+    }
+    assert_eq!(
+        fs::read(snapshot_wal.join("00000002.wal")).expect("live WAL in snapshot"),
+        LIVE_WAL,
+        "the captured live system WAL bytes must be preserved"
+    );
+    verify_manifest(&report.dest_dir).expect("system WAL-filtered snapshot verifies");
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
+}
+
+/// Real WAL fixture for the `WAL_START` legacy-floor regression: a real
+/// `SegmentSet` with a tiny per-segment cap gets one entry per segment
+/// (0, 1, 2, active 3), then `truncate_below(2)` publishes a VALID binary
+/// `WAL_START` naming 2 and unlinks segments 0 and 1. Their saved bytes
+/// are re-created, so the directory ends up with the marker plus the
+/// leftover dead 0/1 files, the live 2 and the active 3.
+fn seed_truncated_real_wal(source: &Path) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("WAL fixture runtime");
+    runtime.block_on(async {
+        let wal_dir = source.join("repos/alpha.shamirwal");
+        let wal = SegmentSet::open(wal_dir.clone(), 1)
+            .await
+            .expect("open real segment set");
+        for version in 1..=3u64 {
+            wal.append_batch(vec![encoded_entry(version)], version)
+                .await
+                .expect("append WAL entry");
+            wal.sync().await.expect("sync WAL segment");
+        }
+        let mut saved = Vec::new();
+        for seq in [0u64, 1] {
+            for suffix in ["wal", "meta"] {
+                let name = format!("{seq:08}.{suffix}");
+                saved.push((
+                    name.clone(),
+                    fs::read(wal_dir.join(&name)).expect("read leftover segment bytes"),
+                ));
+            }
+        }
+        let removed = wal.truncate_below(2).await.expect("truncate WAL prefix");
+        assert_eq!(removed, 2, "segments 0 and 1 must have been truncated");
+        assert!(
+            wal_dir.join("WAL_START").is_file(),
+            "truncate_below must publish the WAL_START marker"
+        );
+        for (name, bytes) in saved {
+            fs::write(wal_dir.join(name), bytes).expect("re-create leftover segment");
+        }
+    });
+}
+
+/// A repository WAL that still carries its (valid, binary) `WAL_START`
+/// marker while the capture is LEGACY (`first_segment`/`journal_from`
+/// both `None`) is refused at the COPY stage: the first-live floor is
+/// unknown there, dead segments 0 and 1 cannot be identified, and
+/// copying them would ship obsolete bytes a restore would replay. The
+/// refusal is repo-scoped — it fires even though the port pins the
+/// SYSTEM WAL floor at `Some(2)` — nothing is published and the whole
+/// destination is removed. Control: removing the marker makes the SAME
+/// legacy WAL copy in full (0-based), pass preflight and publish.
+#[test]
+fn repo_wal_start_without_captured_floor_refuses_copy_and_legacy_control_publishes() {
+    let source = temp_root("wal_start_legacy_source");
+    let to = temp_root("wal_start_legacy_to");
+    write_file(&source.join("repos/alpha/store.bin"), b"store");
+    seed_truncated_real_wal(&source);
+    let port = FaultPort::single_repo(&source);
+    let before = snapshot_tree(&source);
+
+    let (stage, failure) = expect_failed(run(&port, &source, &to).expect_err("must fail"));
+
+    assert_eq!(stage, BackupStage::Copying);
+    assert!(
+        matches!(failure, OnlineBackupFailure::Copy(_)),
+        "a WAL_START without a captured floor must refuse at the copy stage: {failure:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&to).expect("to dir").count(),
+        0,
+        "destination must be removed"
+    );
+    assert!(
+        !to.join("manifest.json").exists(),
+        "no manifest may be published from a refused copy"
+    );
+    assert!(
+        port.pins_released() >= 1,
+        "pins must be released after the copy refusal"
+    );
+    assert_eq!(
+        snapshot_tree(&source),
+        before,
+        "source data dir must be untouched"
+    );
+
+    // Control: the marker removed, the same legacy WAL copies in full.
+    fs::remove_file(source.join("repos/alpha.shamirwal/WAL_START"))
+        .expect("remove WAL_START marker");
+    let report = run(&port, &source, &to).expect("legacy 0-based copy must succeed");
+    let snapshot_wal = report.dest_dir.join("repos/alpha.shamirwal");
+    for seq in ["00000000", "00000001", "00000002"] {
+        assert!(
+            snapshot_wal.join(format!("{seq}.wal")).is_file(),
+            "legacy snapshot must copy segment {seq} in full"
+        );
+    }
+    assert!(
+        !snapshot_wal.join("WAL_START").exists(),
+        "the snapshot must never carry the WAL_START marker"
+    );
+    assert!(report.dest_dir.join("manifest.json").is_file());
+    verify_manifest(&report.dest_dir).expect("legacy full-copy snapshot verifies");
     let _ = fs::remove_dir_all(&source);
     let _ = fs::remove_dir_all(&to);
 }

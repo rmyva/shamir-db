@@ -380,35 +380,20 @@ fn build_snapshot(dir: &Path) {
         per_repo,
         system_store_version: 3,
     };
-    let wal0_entry = crate::sync::durability::backup::ManifestFileEntry {
-        path: "repos/alpha.shamirwal/00000004.wal".to_string(),
-        sha256: files[1].sha256.clone(),
-        size_bytes: files[1].size_bytes,
-    };
-    let wal1_entry = crate::sync::durability::backup::ManifestFileEntry {
-        path: "repos/alpha.shamirwal/00000005.wal".to_string(),
-        sha256: files[3].sha256.clone(),
-        size_bytes: files[3].size_bytes,
+    let wal_segment = |index: usize, seq, sidecar| WalSegmentEntry {
+        seq,
+        file: files[index].path.clone(),
+        sidecar,
+        sha256: files[index].sha256.clone(),
+        size: files[index].size_bytes,
     };
     let wal = WalSection {
         dirs: vec![WalDirEntry {
             repo: "alpha".to_string(),
             dir: "repos/alpha.shamirwal".to_string(),
             segments: vec![
-                WalSegmentEntry {
-                    seq: 4,
-                    file: wal0_entry.path.clone(),
-                    sidecar: Some("repos/alpha.shamirwal/00000004.meta".to_string()),
-                    sha256: wal0_entry.sha256.clone(),
-                    size: wal0_entry.size_bytes,
-                },
-                WalSegmentEntry {
-                    seq: 5,
-                    file: wal1_entry.path.clone(),
-                    sidecar: None,
-                    sha256: wal1_entry.sha256.clone(),
-                    size: wal1_entry.size_bytes,
-                },
+                wal_segment(1, 4, Some(files[2].path.clone())),
+                wal_segment(3, 5, None),
             ],
         }],
     };
@@ -765,9 +750,24 @@ fn v2_verify_refuses_non_canonical_wal_segment_name() {
 }
 
 #[test]
+fn v2_verify_refuses_manifest_listed_wal_start_markers() {
+    for directory in ["repos/alpha.shamirwal", "shamir_db_meta.redb.shamirwal"] {
+        for marker in ["WAL_START", "WAL_START.tmp"] {
+            let dir = DirGuard::new("verify_wal_start_marker");
+            build_snapshot(&dir.0);
+            let relative = format!("{directory}/{marker}");
+            write_file(&dir.0.join(&relative), b"marker");
+            add_file_entry(&dir.0, &relative);
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            set_manifest_fields(&dir.0, |m| m.files[4].path.make_ascii_lowercase());
+            assert!(verify_manifest(&dir.0).is_err());
+        }
+    }
+}
+
+#[test]
 fn v2_verify_refuses_undeclared_direct_wal_file() {
-    // Replay reads every direct `.wal` under the declared dir; an on-disk
-    // segment the listing omits must refuse.
+    // An on-disk segment omitted from the listing must refuse.
     let dir = DirGuard::new("verify_wal_undeclared");
     build_snapshot(&dir.0);
     write_file(&dir.0.join("repos/alpha.shamirwal/00000002.wal"), b"sneaky");

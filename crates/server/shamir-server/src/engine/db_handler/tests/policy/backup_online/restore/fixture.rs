@@ -274,6 +274,23 @@ impl Fixture {
             self.workspace.join(&reported_store)
         };
         port.acquire_pins().expect("truncation pins");
+        let (system_pin, engine_system_first) = self
+            .runtime
+            .block_on(bounded(
+                "system WAL floor",
+                self.db.pin_system_wal_for_backup(),
+            ))
+            .expect("engine system WAL pin");
+        assert!(
+            engine_system_first.is_some(),
+            "the fixture system WAL must be file-backed"
+        );
+        assert_eq!(
+            port.system_wal_first(),
+            engine_system_first,
+            "the real adapter must preserve the engine's pinned system WAL floor"
+        );
+        drop(system_pin);
 
         // Capture barrier: the flush point of the only commit so far.
         let captured = port.capture_point("app/main").expect("capture barrier");
@@ -327,9 +344,10 @@ impl Fixture {
         );
 
         // The sealed WAL (frozen by the seal hold) is staged second.
-        copy_tree(
+        copy_wal_tree(
             &self.repo_wal_dir(),
             &repos_dir.join(format!("{REPO}.shamirwal")),
+            captured.first_segment,
         );
 
         // Release the live repo's seal hold BEFORE any later add_repo or
@@ -374,6 +392,7 @@ impl Fixture {
         // every catalogue row committed before now, including the late
         // repo when registered.
         let system_version = port.capture_system_store().expect("system store capture");
+        let system_wal_first = port.system_wal_first();
         copy_fjall_store_tree(
             &self.workspace.join(SYSTEM_DIR),
             &snapshot_dir.join(SYSTEM_DIR),
@@ -384,7 +403,11 @@ impl Fixture {
         let system_wal_rel = format!("{SYSTEM_DIR}.shamirwal");
         let system_wal_dir = self.workspace.join(&system_wal_rel);
         if system_wal_dir.exists() {
-            copy_tree(&system_wal_dir, &snapshot_dir.join(&system_wal_rel));
+            copy_wal_tree(
+                &system_wal_dir,
+                &snapshot_dir.join(&system_wal_rel),
+                system_wal_first,
+            );
         }
 
         port.release_pins();
@@ -815,6 +838,36 @@ fn build_wal_section(snapshot_dir: &Path) -> WalSection {
             dir: wal_rel,
             segments,
         }],
+    }
+}
+
+/// Copy the WAL files that belong to the captured live range. A real
+/// truncation installs `WAL_START`; that control marker, its interrupted
+/// publication temp, and any stale segment/sidecar below the captured floor
+/// are not snapshot payload.
+fn copy_wal_tree(source: &Path, target: &Path, first_segment: Option<u64>) {
+    fs::create_dir_all(target).expect("create target WAL dir");
+    for entry in fs::read_dir(source).expect("source WAL entry") {
+        let entry = entry.expect("WAL dir entry");
+        let name = entry.file_name();
+        if name == "WAL_START" || name == "WAL_START.tmp" {
+            continue;
+        }
+        let name_text = name.to_string_lossy();
+        let segment_seq = [".wal", ".meta"].into_iter().find_map(|suffix| {
+            name_text
+                .strip_suffix(suffix)
+                .and_then(|stem| stem.parse::<u64>().ok())
+        });
+        if segment_seq.is_some_and(|seq| first_segment.is_some_and(|first| seq < first)) {
+            continue;
+        }
+        let destination = target.join(&name);
+        if entry.file_type().expect("WAL entry type").is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).expect("copy WAL file");
+        }
     }
 }
 

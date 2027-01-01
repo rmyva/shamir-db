@@ -4,10 +4,14 @@
 //! one *active* segment (the append tail) plus zero or more *sealed*
 //! segments (closed, replay/delete-only). When the active segment crosses
 //! `max_bytes` it is sealed and a fresh active segment with the next seq is
-//! rotated in. Truncation deletes a contiguous sealed prefix whose records
-//! are durable in history (`max_version <= durable_watermark`); the first
-//! pinned, zero-version, or over-watermark segment stops that pass. A failed
-//! unlink likewise stops before later candidates, which remain for retry.
+//! rotated in. Truncation removes the longest contiguous eligible sealed
+//! prefix whose maximum is strictly below the minimum version in every
+//! surviving segment, including the active segment; empty sealed segments are
+//! the exception and are eligible without a version bound. A valid
+//! `WAL_START` marker makes lower sequences dead: they are never replayed, and
+//! open best-effort unlinks them after discovery. Failed unlinks remain tracked
+//! as pending physical retention. Truncation publishes the new start before
+//! attempting queued unlinks, so failures can be retried without reviving data.
 //!
 //! Files are named `NNNNNNNN.wal` (zero-padded 8-digit seq, lexical =
 //! chronological). The active segment is never deleted nor rewritten — the
@@ -35,6 +39,8 @@ pub(super) use crate::segment::wal_sink::WalSink;
 pub(super) use crate::wal_entry_v2::WalEntryV2;
 pub(super) use crate::wal_segment::{wal_io_error, WalSegment};
 
+#[path = "beginning.rs"]
+mod beginning;
 #[path = "truncation.rs"]
 mod truncation;
 
@@ -118,6 +124,7 @@ pub(super) struct Inner {
     pub(super) sealed: Vec<SealedMeta>,
     pub(super) active: Arc<WalSegment>,
     pub(super) active_seq: u64,
+    pub(super) pending_unlinks: Vec<PathBuf>,
 }
 
 #[cfg(test)]
@@ -176,7 +183,13 @@ fn parse_seg_seq(name: &str) -> Option<u64> {
     (seg_file_name(seq) == name).then_some(seq)
 }
 
-fn discover_segment_seqs(scan_dir: &Path) -> DbResult<Vec<u64>> {
+/// Scan `*.wal` segment names, sorted ascending, and — when a `WAL_START`
+/// marker publishes `first_live_seq` — require that canonical sequence to be
+/// present among them. A canonical name that the directory scan cannot see
+/// (a case-aliased `NNNNNNNN.WAL` on a case-insensitive disk, a missing file)
+/// must stop open/strict read BEFORE any deletion or fresh initialization:
+/// silently skipping the first live segment would drop committed data.
+fn discover_segment_seqs(scan_dir: &Path, first_live_seq: Option<u64>) -> DbResult<Vec<u64>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(scan_dir)
         .map_err(|e| wal_io_error(format!("SegmentSet read_dir {scan_dir:?}"), e))?
@@ -200,6 +213,15 @@ fn discover_segment_seqs(scan_dir: &Path) -> DbResult<Vec<u64>> {
             "SegmentSet contains multiple filenames for the same segment sequence".into(),
         ));
     }
+    if let Some(first) = first_live_seq.filter(|first| out.binary_search(first).is_err()) {
+        return Err(DbError::Storage(format!(
+            "SegmentSet in {scan_dir:?}: the published WAL start names segment \
+             {first:08}.wal, but no canonical file for it was found in the directory \
+             scan (possibly case-aliased as {first:08}.WAL on a case-insensitive \
+             disk); refusing to delete or initialize anything; restore a complete \
+             known-good WAL backup before reopening"
+        )));
+    }
     Ok(out)
 }
 
@@ -222,18 +244,42 @@ impl SegmentSet {
     /// `shamir_tunables::instance_defaults::WAL_SEGMENT_MAX_BYTES`).
     ///
     /// Scans `*.wal`, parses each seq, sorts ascending; the highest seq is
-    /// the active segment, the rest are sealed. Each sealed segment's
-    /// `max_version` is computed once here via a one-shot `replay` (a rare
-    /// open-time cost). An empty directory gets a fresh active `00000000.wal`.
+    /// the active segment, the rest are sealed. If `WAL_START` is present,
+    /// lower sequences are excluded from replay and best-effort unlinked after
+    /// segment-name discovery. Each sealed segment's `max_version` is computed
+    /// once here via a one-shot `replay` (a rare open-time cost). An empty
+    /// directory gets a fresh active `00000000.wal`.
     pub async fn open(dir: PathBuf, max_bytes: u64) -> DbResult<Self> {
         let scan_dir = dir.clone();
-        let mut seqs: Vec<u64> = spawn_blocking(move || -> DbResult<Vec<u64>> {
-            open_dir_synced(&scan_dir)
-                .map_err(|e| wal_io_error(format!("SegmentSet create_dir {scan_dir:?}"), e))?;
-            discover_segment_seqs(&scan_dir)
-        })
-        .await
-        .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))??;
+        let (mut seqs, pending_unlinks): (Vec<u64>, Vec<PathBuf>) =
+            spawn_blocking(move || -> DbResult<_> {
+                open_dir_synced(&scan_dir)
+                    .map_err(|e| wal_io_error(format!("SegmentSet create_dir {scan_dir:?}"), e))?;
+                let first_live_seq = beginning::read(&scan_dir)?;
+                if first_live_seq.is_some() {
+                    // The marker makes lower segments dead. Confirm its directory
+                    // entry is durable before any cleanup can erase those files.
+                    beginning::sync_directory(&scan_dir)?;
+                }
+                let seqs = discover_segment_seqs(&scan_dir, first_live_seq)?;
+                let mut pending_unlinks = Vec::new();
+                if let Some(first_live_seq) = first_live_seq {
+                    for seq in seqs.iter().copied().filter(|seq| *seq < first_live_seq) {
+                        let path = scan_dir.join(seg_file_name(seq));
+                        if let Err(error) = truncation::unlink_dead(&path) {
+                            log::error!("SegmentSet open unlink dead WAL {path:?}: {error}");
+                            pending_unlinks.push(path);
+                        }
+                    }
+                }
+                let seqs = seqs
+                    .into_iter()
+                    .filter(|seq| first_live_seq.is_none_or(|first| *seq >= first))
+                    .collect();
+                Ok((seqs, pending_unlinks))
+            })
+            .await
+            .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))??;
 
         if seqs.is_empty() {
             // Fresh directory — create the first active segment.
@@ -263,6 +309,7 @@ impl SegmentSet {
                     sealed: Vec::new(),
                     active,
                     active_seq,
+                    pending_unlinks: Vec::new(),
                 })),
             });
         }
@@ -408,6 +455,7 @@ impl SegmentSet {
                 sealed,
                 active,
                 active_seq,
+                pending_unlinks,
             })),
         })
     }
@@ -723,6 +771,9 @@ impl SegmentSet {
     /// `NotFound` is tolerated for concurrent truncation, while `PermissionDenied`
     /// is retried a bounded number of times and then returned as an error.
     pub async fn replay(&self) -> DbResult<Vec<WalEntryV2>> {
+        // Exclude WAL_START publication/unlink reconciliation so the snapshot
+        // cannot contain a prefix that becomes dead before its files are read.
+        let _gate = self.lock_truncation().await;
         // Snapshot sealed metadata + active Arc under the lock; do I/O after.
         let (mut sealed, active) = {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
@@ -785,13 +836,20 @@ impl SegmentSet {
     /// Read every discovered segment in sequence and frame order, ignoring sidecars.
     ///
     /// The caller must keep the directory offline and stable during the read.
-    /// A missing directory, no segments, or a missing discovered file is an error.
-    /// This does not open an append handle or create, repair, or seal anything.
+    /// A missing directory, no live segments, or a missing discovered live
+    /// file is an error. Sequences below a valid `WAL_START` are ignored.
+    /// This does not open an append handle or create, repair, seal, or delete
+    /// anything.
     /// Cancel-safe: yes; the blocking task may finish after cancellation, but only reads.
     pub async fn read_entries_strict(dir: &Path) -> Result<Vec<WalEntryV2>, WalStrictReadError> {
         let dir = dir.to_path_buf();
         spawn_blocking(move || {
-            let seqs = discover_segment_seqs(&dir)?;
+            let first_live_seq = beginning::read(&dir)?;
+            let seqs = discover_segment_seqs(&dir, first_live_seq)?;
+            let seqs = seqs
+                .into_iter()
+                .filter(|seq| first_live_seq.is_none_or(|first| *seq >= first));
+            let seqs = seqs.collect::<Vec<_>>();
             if seqs.is_empty() {
                 return Err(DbError::NotFound(format!("No WAL segments in {dir:?}")).into());
             }

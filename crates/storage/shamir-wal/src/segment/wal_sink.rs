@@ -462,8 +462,8 @@ impl WalSink {
         }
     }
 
-    /// See [`SegmentSet::sealed_bytes_between`]; eligibility is restricted to
-    /// the contiguous front prefix.
+    /// See [`SegmentSet::sealed_bytes_between`]; bytes count all segments
+    /// newly made jointly truncatable between the two durability ceilings.
     pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
         match self {
             Self::File(segset) => segset.sealed_bytes_between(from, through),

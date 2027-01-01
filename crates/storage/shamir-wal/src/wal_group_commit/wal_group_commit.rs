@@ -504,8 +504,9 @@ impl WalGroupCommit {
         self.sink.sealed_retained_bytes().await
     }
 
-    /// Bytes of eligible sealed WAL in the contiguous front prefix whose
-    /// newest version is in `from..=through`.
+    /// Bytes of sealed WAL newly made jointly truncatable as durability
+    /// advances from just below `from` through `through`. This includes lower
+    /// versions that become safe only as part of the same newly safe prefix.
     pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
         self.sink.sealed_bytes_between(from, through)
     }
@@ -526,8 +527,8 @@ impl WalGroupCommit {
         self.sink.bytes_written_total()
     }
 
-    /// Distance from `durable_version` to the oldest independently-safe
-    /// sealed segment boundary (0 when no segment is truncatable).
+    /// Distance from `durable_version` to the oldest jointly-safe sealed
+    /// segment boundary (0 when no segment is truncatable).
     pub fn truncation_lag_versions(&self, durable_version: u64) -> u64 {
         self.sink.truncation_lag_versions(durable_version)
     }

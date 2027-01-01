@@ -919,22 +919,26 @@ fn wal_segment_boundary_requires_complete_sealed_range() {
                 write_file(&source.path().join(name), b"");
             }
         }
+        let wal_dir = source.path().join("repos/alpha.shamirwal");
+        let stale = "00000003.wal|00000003.meta|WAL_START|WAL_START.tmp";
+        for name in stale.split('|') {
+            write_file(&wal_dir.join(name), b"obsolete WAL artifact");
+        }
         let port = TestPort::single_repo(source.path()).with_segment_bounds(Some(4), Some(6));
         match run(&port, source.path(), to.path(), &CancelFlag::default()) {
             Ok(report) => {
                 assert_eq!(omitted, None, "a missing segment must fail verification");
+                let copied_wal = report.dest_dir.join("repos/alpha.shamirwal");
+                assert!(stale.split('|').all(|name| !copied_wal.join(name).exists()));
                 verify_manifest(&report.dest_dir).expect("complete range must verify");
             }
             Err(error) => {
                 assert!(omitted.is_some(), "complete range must succeed: {error:?}");
-                assert!(matches!(
-                    error,
-                    OnlineBackupError::Failed {
-                        stage: BackupStage::Verifying,
-                        source: OnlineBackupFailure::Verify(_),
-                        ..
-                    }
-                ));
+                assert_eq!(error.stage(), BackupStage::Verifying);
+                let OnlineBackupError::Failed { source, .. } = error else {
+                    panic!("expected verification failure");
+                };
+                assert!(matches!(source, OnlineBackupFailure::Verify(_)));
             }
         }
     }

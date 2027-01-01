@@ -323,7 +323,7 @@ What changed for those who built from source before is in
   the application. The TypeScript client delivers `slow_consumer` past a full queue; in
   the Rust and Node clients a full queue can still lose this reason, not the end. `close()` of a cursor waits for
   the calls before it, so a `next()` after it opens nothing.
-- WAL truncation removes only the individually safe sealed prefix: pinned, zero-version, above-watermark, overlapping (including with active), or unlink-failed segments stop the pass; proven-empty unpinned files may be removed, with no atomic grouping, and overlap can block indefinitely.
+- WAL cleanup now commits a whole safe prefix in `WAL_START` before deleting files; older binaries ignore this marker and can replay leftover segments.
 - Online backups record each repo's WAL start at seal; restore checks the exact journal range while legacy replay remains supported. Verification distinguishes a source sequence gap from a listed file missing on disk; a fresh backup after older segments are cleaned may help, but is not guaranteed.
 - Write-ahead log: a damaged frame length no longer costs the valid entries behind it
   when the last of them is whole. The start refuses with the file and the offset and

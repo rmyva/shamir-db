@@ -180,6 +180,8 @@ pub struct EngineBackupPort {
     captured: Mutex<TFxMap<String, (String, String, PathBuf)>>,
     /// Step-A truncation pins, held until `release_pins` (drop; idempotent).
     pins: Mutex<Vec<TruncationPinGuard>>,
+    /// First retained segment of the pinned system-store WAL, if file-backed.
+    system_wal_first: Mutex<Option<u64>>,
     /// Seal holds per repo, kept until `end_seal` (design "Step 1d
     /// decisions" (a)); removing the entry drops the hold (idempotent).
     seals: Mutex<TFxMap<String, SealHold>>,
@@ -206,6 +208,7 @@ impl EngineBackupPort {
             run,
             captured: Mutex::new(TFxMap::default()),
             pins: Mutex::new(Vec::new()),
+            system_wal_first: Mutex::new(None),
             seals: Mutex::new(TFxMap::default()),
             reclaim_hold: Mutex::new(None),
             cancel: CancelFlag::default(),
@@ -700,12 +703,24 @@ impl OnlineBackupPort for EngineBackupPort {
     fn acquire_pins(&self) -> Result<(), PortError> {
         let keys: Vec<String> = self.captured.lock().keys().cloned().collect();
         let mut pins = self.pins.lock();
+        match self.bridge(self.db.pin_system_wal_for_backup()) {
+            Ok((guard, first)) => {
+                pins.push(guard);
+                *self.system_wal_first.lock() = first;
+            }
+            Err(_) => {
+                pins.clear();
+                *self.system_wal_first.lock() = None;
+                return Err(PortError::PinAcquire);
+            }
+        }
         for key in &keys {
             let Some(repo) = self.resolve(key) else {
                 // Clear under the already-held pins lock: calling
                 // `release_pins` here would re-lock the same non-reentrant
                 // mutex (self-deadlock).
                 pins.clear();
+                *self.system_wal_first.lock() = None;
                 drop(pins);
                 return Err(PortError::PinAcquire);
             };
@@ -737,14 +752,35 @@ impl OnlineBackupPort for EngineBackupPort {
                     repo: repo.to_string(),
                     source: Self::barrier_error(repo, error),
                 })?;
+        // Step A's truncation pin keeps this live range stable through the
+        // first WAL copy pass. Read the bound from the same repo WAL group
+        // after the capture barrier; the seal hold samples it again at seal.
+        let bounds = self
+            .bridge(instance.wal_group())
+            .map_err(|error| PortError::Capture {
+                repo: repo.to_string(),
+                source: io::Error::other(error.to_string()),
+            })?
+            .backup_bounds()
+            .ok_or_else(|| PortError::Capture {
+                repo: repo.to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file-backed repository has no WAL backup bounds",
+                ),
+            })?;
         Ok(CapturedPoint {
             wal_position: position,
-            first_segment: None,
+            first_segment: Some(bounds.0),
             active_segment: None,
             journal_from: None,
             store_dir: self.store_dir_for(repo),
             schema_version: 0,
         })
+    }
+
+    fn system_wal_first(&self) -> Option<u64> {
+        *self.system_wal_first.lock()
     }
 
     fn capture_system_store(&self) -> Result<u64, PortError> {
@@ -869,6 +905,7 @@ impl OnlineBackupPort for EngineBackupPort {
 
     fn release_pins(&self) {
         self.pins.lock().clear();
+        *self.system_wal_first.lock() = None;
         *self.reclaim_hold.lock() = None;
     }
 }

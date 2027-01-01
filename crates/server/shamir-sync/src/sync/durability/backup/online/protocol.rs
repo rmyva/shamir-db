@@ -352,10 +352,7 @@ fn publication_failed(stage: BackupStage, dir: &Path, error: std::io::Error) -> 
     )
 }
 
-/// One copy pass's shared context (keeps argument lists short): the
-/// stage tag, cancellation, retry options and — for the seal re-copy
-/// passes — the cooperative gate plus the destination digests
-/// authenticated outside the hold.
+/// Store-copy settings.
 struct PassCtx<'a> {
     cancel: &'a CancelFlag,
     options: &'a CopyOptions,
@@ -365,7 +362,7 @@ struct PassCtx<'a> {
 }
 
 impl PassCtx<'_> {
-    /// One copy pass mapped onto a stage-tagged protocol error.
+    /// One store copy pass mapped onto a stage-tagged protocol error.
     fn run(
         &self,
         source: &Path,
@@ -387,20 +384,29 @@ impl PassCtx<'_> {
     }
 }
 
-/// WAL copy passes for every file-backed repo, WAL before stores
-/// (design 4.2 step C). Returns (repo name, snapshot-relative dir,
-/// files relative to the WAL dir).
+/// Copy WALs before stores. Returns repo, snapshot-relative dir, and files.
 fn copy_wal_dirs(
     ctx: &PassCtx<'_>,
     repos: &[RepoSource],
     source_root: &Path,
     dest_dir: &Path,
+    first_segments: &BTreeMap<String, Option<u64>>,
 ) -> Result<Vec<(String, String, Vec<CopiedFile>)>, OnlineBackupError> {
     let mut copied = Vec::new();
     for repo in repos {
         if let Some(wal) = &repo.wal_dir {
             let dest_wal = wal_dest_dir(source_root, dest_dir, repo);
-            let result = ctx.run(wal, &dest_wal, &[])?;
+            let first_segment = first_segments.get(&repo.name).copied().flatten();
+            let result = copy_engine::run_wal_copy_pass(
+                wal,
+                &dest_wal,
+                first_segment,
+                ctx.cancel,
+                ctx.options,
+                ctx.gate,
+                ctx.preauth,
+            )
+            .map_err(|error| copy_failed(ctx.stage, error))?;
             let dir_rel = dest_wal
                 .strip_prefix(dest_dir)
                 .map(rel_slash)
@@ -655,10 +661,12 @@ fn run_steps(
             cleanup: None,
         });
     }
+    let mut captured_first_segments = BTreeMap::new();
     for repo in &repos {
-        let _point = port
+        let point = port
             .capture_point(&repo.name)
             .map_err(|error| failed(BackupStage::Captured, error))?;
+        captured_first_segments.insert(repo.name.clone(), point.first_segment);
         progress.note_repo_progress(&repo.name, 0, 0);
     }
     let system_store_version = port
@@ -686,6 +694,7 @@ fn run_steps(
         &repos,
         source_root,
         dest_dir,
+        &captured_first_segments,
     )?;
     // Test-only seam: raise cancellation exactly at the C→D boundary
     // (after the WAL passes, before the first store pass — a point no
@@ -693,28 +702,21 @@ fn run_steps(
     // the existing cancellation check that observes it.
     #[cfg(test)]
     test_seams::fire_before_boundary(BackupStage::Copying);
-    copy_engine::run_data_dir_copy_pass(source_root, dest_dir, &wal_dirs, false, cancel, options)
-        .map_err(|error| copy_failed(BackupStage::Copying, error))?;
+    copy_engine::run_data_dir_copy_pass_with_system_wal_first(
+        source_root,
+        dest_dir,
+        &wal_dirs,
+        false,
+        port.system_wal_first(),
+        cancel,
+        options,
+    )
+    .map_err(|error| copy_failed(BackupStage::Copying, error))?;
 
-    // E. Seal (design "Step 1d decisions" (a)/(b), Q12): per repo —
-    // seal_point, THAT repo's seal re-copy (WAL dir then store dir) whose
-    // final hashes define the snapshot, then end_seal; the seal hold lives
-    // exactly through its re-copy, spanned by an RAII guard so EVERY exit
-    // (failure, cap trip, cancellation, unwind) ends the hold before the
-    // next repo and before any output cleanup (`end_seal` is idempotent).
-    // The re-copy runs while writers' visibility is paused (drain pause
-    // survives seal_point), bounded by `cap` cooperatively DURING the
-    // work: the per-repo monotonic start is taken immediately before
-    // `seal_point_before` so the barrier is inside the budget; the gate
-    // travels through listing, per-chunk writes, sharing-retry sleeps
-    // (clamped to the deadline) and the fsync surroundings of BOTH the
-    // repo's WAL and store passes, and bytes are checked cumulatively
-    // (retries included) BEFORE each chunk is written. A blocking syscall
-    // can still overrun the deadline — the cap is cooperative, never a
-    // detached kill. The residual pass holds NO gate.
-    // Test-only seam: raise cancellation exactly at the D→E boundary
-    // (a point no copy-pass hook can reach); must stay before the
-    // existing cancellation check below.
+    // E. Per-repo seal holds span both recopy passes and release on every
+    // path before cleanup. SealGate checks deadline/cancel cooperatively
+    // through barrier and I/O; blocking syscalls cannot be preempted. The
+    // residual pass runs outside every seal hold and cap.
     #[cfg(test)]
     test_seams::fire_before_boundary(BackupStage::Sealing);
     if cancel.is_cancelled() {
@@ -732,16 +734,8 @@ fn run_steps(
             exclude.push(repo.store_dir.clone());
         }
         for repo in &repos {
-            // Destination digests are authenticated ONCE, outside the
-            // seal hold (before the barrier) and CANCELLATION-ONLY —
-            // this read-only pass does NOT consume the repo's writer-
-            // block budget; the deadline is created only after it, so
-            // the budget starts right before the actual seal. Each
-            // destination tree authenticates into its OWN map (keys
-            // are rel paths within that tree); a missing destination
-            // root yields an empty map. Only when the destination dir
-            // is not derivable pre-seal (out-of-tree store dir) is the
-            // comparison left to hash-under-hold.
+            // Authenticate this destination tree once, outside the seal hold.
+            // Fresh snapshots and pinned WAL floors keep the comparison floor stable.
             let wal_preauth = if repo.wal_dir.is_some() {
                 let dest_wal = wal_dest_dir(source_root, dest_dir, repo);
                 copy_engine::authenticate_dest(&dest_wal, cancel, None)
@@ -802,8 +796,13 @@ fn run_steps(
                 }
             };
             if repo.wal_dir.is_some() {
-                let wal =
-                    copy_wal_dirs(&wal_ctx, std::slice::from_ref(repo), source_root, dest_dir)?;
+                let wal = copy_wal_dirs(
+                    &wal_ctx,
+                    std::slice::from_ref(repo),
+                    source_root,
+                    dest_dir,
+                    &BTreeMap::from([(repo.name.clone(), point.first_segment)]),
+                )?;
                 recopy.wal_final.extend(wal);
             }
             let store_rel = store_dest_known
@@ -827,11 +826,12 @@ fn run_steps(
         }
         // Residual pass: NO gate (it holds no repo's seal) and NO cap
         // check — it is outside every hold; stage-boundary bounded.
-        recopy.residual = copy_engine::run_data_dir_copy_pass(
+        recopy.residual = copy_engine::run_data_dir_copy_pass_with_system_wal_first(
             source_root,
             dest_dir,
             &exclude,
             true,
+            port.system_wal_first(),
             cancel,
             options,
         )

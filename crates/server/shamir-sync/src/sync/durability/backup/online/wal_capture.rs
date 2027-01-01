@@ -132,6 +132,13 @@ pub enum PortError {
 
 /// The port the online backup protocol calls (design 4.2).
 pub trait OnlineBackupPort {
+    /// The engine-pinned first live segment of the SYSTEM store WAL, when
+    /// available. The data-directory copy fails closed if a SYSTEM WAL
+    /// start marker is present without this floor. Default: no floor.
+    fn system_wal_first(&self) -> Option<u64> {
+        None
+    }
+
     /// The captured repo set, fixed at step A (design Q9: catalogue
     /// snapshot; later catalogue mutations are not picked up).
     fn catalogue(&self) -> Result<Vec<RepoSource>, PortError>;
