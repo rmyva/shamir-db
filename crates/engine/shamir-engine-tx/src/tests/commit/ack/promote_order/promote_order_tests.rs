@@ -1,26 +1,12 @@
 //! P0 stage L3b — p0-index-promote-order regression tests.
 //!
 //! Vector promotes of DIFFERENT transactions touching the same rid are
-//! ordered by the per-backend promote turnstile (`promote_turn` +
-//! `turn_finished` + `turn_notify`, tickets created in the Phase 5d DELTA
-//! half, awaited before `enter_write`, released before the next wait or on
-//! `Drop`). Without it, transaction B (published later, chunk idx+1) can
-//! promote BEFORE transaction A (chunk idx, parked between publish and
-//! promote) and A's stale mutation overwrites B's.
-//!
-//! Oracle: `distance_of(backend, q, rid)` reads the cosine DISTANCE (0 = identical) of ONE
-//! specific rid — tie-immune, unlike a top-hit `match_score` (which the
-//! graph may legitimately answer with EITHER the seed vector or B's own
-//! vector at distance 0 when both vectors are live).
-//!
-//! Determinism: transaction A is parked at the pre-broadcast test hook
-//! (fires AFTER publish, BEFORE `promote_vectors`); transaction B's promote
-//! must WAIT at the turnstile — observed via the backend's one-shot
-//! `arm_promote_turn_wait_hook_for_test` — before A is resumed. The hooks
-//! are armed only AFTER the seed transaction has committed (arming the
-//! journal hook earlier would park the seed forever). No sleeps; every DIRECT
-//! await on the test's own task is bounded by `within`; awaits inside the
-//! spawned tasks are bounded by the outer `within(join)`.
+//! ordered by the per-backend promote turnstile. Without it, a later publish
+//! can promote first and an earlier stale mutation overwrites the newer row.
+//! Scenarios cover same-rid updates/reinsert and cross-table ordering.
+//! Oracle: per-rid cosine distance is tie-immune; each live vector is checked
+//! independently. Hooks park one publish until the competing turn is observed.
+//! All test-task waits are bounded by `within`.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -98,7 +84,7 @@ pub(super) fn vec_record(emb_key_id: u64, vec: &[f64]) -> InnerValue {
     InnerValue::Map(m)
 }
 
-/// The table's `VectorBackend`, with the registry Vec kept alive by the caller.
+/// The table's vector backend. The caller retains the registry Vec.
 pub(super) fn as_vector(backends: &[Arc<dyn IndexBackend>]) -> &VectorBackend {
     backends
         .iter()
@@ -269,7 +255,16 @@ async fn direct_after_release(tx_delete: bool, set_vector: Option<bool>) {
     let mut outcome = within(commit).await.unwrap().unwrap();
     assert_eq!(outcome.materialization, MaterializationState::Complete);
     join_tail(&mut outcome).await;
-    assert_eq!(backend.applied_prefix(), prefix + 2);
+    let expected_prefix = if tx_delete && set_vector == Some(false) {
+        prefix + 1
+    } else {
+        prefix + 2
+    };
+    assert_eq!(
+        backend.applied_prefix(),
+        expected_prefix,
+        "tx vector chunk plus any direct vector mutation are acked once"
+    );
     if let Some(row) = replacement {
         assert_eq!(within(tbl.get(rid)).await.unwrap(), row);
     } else {
@@ -593,19 +588,9 @@ async fn rv_index_l3b_promote_order_delete_then_reinsert_present_newest() {
     drop((pin_a, pin_b));
 }
 
-/// (d) a FAILED promote (the `FAIL_VECTOR_PROMOTE_TX_ID` failpoint, which
-/// fires BEFORE the ticket loop, so the tickets Drop unentered at the end of
-/// `promote_vectors`' per-table call) releases the turn: B (parked behind
-/// A's failed chunk) still promotes — no hang — and A's failed chunk stays
-/// unacknowledged (prune prefix stays at 1).
-///
-/// Fails on old code because: without the Drop-based release (turnstile
-/// kept, release dropped) B's waiter is never woken after A's failure and
-/// `within(task_b)` stalls out; reverting the turnstile entirely makes B
-/// promote while A is parked, the turn-wait one-shot never fires, and
-/// `within(turn_rx)` fails.
-///
-/// Awaits inside the spawned tasks are bounded by the outer `within(join)`.
+/// A failed graph promote releases A's turn and leaves its durable delta pending.
+/// B's successful promote reconciles the current row image before advancing the
+/// contiguous applied prefix; the test parks B until A's ticket has dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
@@ -658,11 +643,14 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
     within(tbl.update_tx(rid, &vec_record(emb, &[0.0, 0.0, 1.0]), Some(&mut tx_b)))
         .await
         .unwrap();
+    let reached_b = Arc::new(tokio::sync::Notify::new());
+    let resume_b = Arc::new(tokio::sync::Notify::new());
+    tbl.pause_next_vector_put(Arc::clone(&reached_b), Arc::clone(&resume_b));
     let repo_b = repo.clone();
     let task_b = tokio::spawn(async move { repo_b.commit_tx(tx_b).await });
     let _ = within(turn_rx).await;
 
-    // Resume A: its promote fails; the ticket Drop must release the turn.
+    // Resume A: its failure releases the turn; B then parks before graph put.
     park.resume.notify_one();
     let mut outcome_a = within(task_a).await.unwrap().unwrap();
     assert_eq!(
@@ -671,11 +659,25 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
         "a failed post-lock promote must NOT defer the tx (III.5)"
     );
     join_tail(&mut outcome_a).await;
+    within(reached_b.notified()).await;
+    assert_eq!(
+        backend.pending_vector_deltas(),
+        vec![(1, vec![rid])],
+        "A's dropped failed ticket must be pending before B reconciles it"
+    );
     FAIL_VECTOR_PROMOTE_TX_ID.store(0, Ordering::SeqCst);
+    resume_b.notify_one();
 
-    // No hang: B promotes through the released turn.
+    // No hang: B promotes through the released turn and reconciles A's row.
     let mut outcome_b = within(task_b).await.unwrap().unwrap();
+    assert_eq!(
+        outcome_b.materialization,
+        MaterializationState::Complete,
+        "B's successful promote must remain materialized"
+    );
     join_tail(&mut outcome_b).await;
+
+    assert!(backend.pending_vector_deltas().is_empty());
 
     // Per-rid oracle (tie-immune): B's vector is live after A's failed
     // promote, and A's failed mid vector never landed for this rid.
@@ -690,13 +692,9 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
         "A's failed mid vector must NOT be live (score {s_mid})"
     );
 
-    // A's failed chunk stays unacknowledged (never acked by its failure);
-    // the prune prefix therefore cannot pass it even though B acked later.
-    assert_eq!(
-        backend.applied_prefix(),
-        1,
-        "the failed chunk must stay unacknowledged behind the prefix"
-    );
+    // A's failed chunk is reconciled from the current row image after B's
+    // chunk is applied. The seed + reconciled A + B must form prefix 3.
+    assert_eq!(backend.applied_prefix(), 3, "B reconciles A before the prefix advances");
     drop((pin_a, pin_b));
 }
 

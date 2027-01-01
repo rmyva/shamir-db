@@ -557,6 +557,7 @@ async fn dump_and_flip_publish_companion_before_bounded_prune() {
         },
         next,
         7,
+        old.delta_applied_upto,
     )
     .await
     .expect_err("prune failure must be reported after metadata commit");

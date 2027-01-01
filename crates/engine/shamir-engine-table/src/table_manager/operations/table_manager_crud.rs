@@ -51,51 +51,108 @@ impl TableManager {
         e.into()
     }
 
-    /// The row lock orders same-RID appends with commit deltas (fresh IDs
-    /// have no predecessor). Planning mutates the vector graph, so append
-    /// first. Do not wait for a parked promote: version admission fences it.
     async fn direct_delta(
         &self,
         backend: &Arc<dyn IndexBackend>,
         rid: RecordId,
         before: Option<&InnerValue>,
         after: Option<&InnerValue>,
-        fresh: bool,
         version: u64,
     ) -> DbResult<Option<(u64, VectorPromoteTicket)>> {
-        if version == 0 || !matches!(backend.descriptor().kind, IndexKind::Vector(_)) {
-            return Ok(None);
-        }
-        if self.index2_registry.state_of(backend.descriptor().id).await != Some(IndexState::Ready) {
-            return Ok(None);
-        }
-        let vector = after.and_then(|row| backend.vector_of(row));
-        // A missing row at a caller-supplied RID can follow a delete. Keep
-        // its tombstone even if the replacement has no embedding.
-        if (fresh && vector.is_none()) || before.is_some_and(|old| backend.vector_of(old) == vector)
+        if version == 0
+            || !matches!(backend.descriptor().kind, IndexKind::Vector(_))
+            || self.index2_registry.state_of(backend.descriptor().id).await
+                != Some(IndexState::Ready)
         {
             return Ok(None);
         }
-        match vector {
-            Some(vector) => {
-                shamir_index::append_ticket(
-                    backend.clone(),
-                    &self.info_store,
-                    &[(rid, vector)],
-                    &[],
-                )
-                .await
+        let before_vector = before.and_then(|row| backend.vector_of(row));
+        let after_vector = after.and_then(|row| backend.vector_of(row));
+        if before_vector == after_vector {
+            return Ok(None);
+        }
+        let (vecs, deleted) = match after_vector {
+            Some(vector) => (vec![(rid, vector)], Vec::new()),
+            None => (Vec::new(), vec![rid]),
+        };
+        shamir_index::append_ticket(Arc::clone(backend), &self.info_store, &vecs, &deleted)
+            .await
+            .map_err(Self::io_err)
+    }
+
+    async fn apply_direct_index2_change(
+        &self,
+        backend: &Arc<dyn IndexBackend>,
+        rid: RecordId,
+        before: Option<&InnerValue>,
+        after: Option<&InnerValue>,
+        version: u64,
+    ) -> DbResult<()> {
+        let is_vector = matches!(backend.descriptor().kind, IndexKind::Vector(_));
+        let before_vector = before.and_then(|row| backend.vector_of(row));
+        let after_vector = after.and_then(|row| backend.vector_of(row));
+        if is_vector && before_vector == after_vector {
+            return Ok(());
+        }
+
+        // Reserve durability before planning. A failed append is reported only
+        // after the graph planner has had its chance to apply the row image.
+        let delta = if is_vector {
+            self.direct_delta(backend, rid, before, after, version).await
+        } else {
+            Ok(None)
+        };
+        let ops = match (before, after) {
+            (None, Some(after)) => backend.plan_insert_tx(rid, after, None).await,
+            (Some(before), Some(after)) => {
+                backend.plan_update_tx(rid, before, after, None).await
             }
-            None => {
-                shamir_index::append_ticket(backend.clone(), &self.info_store, &[], &[rid]).await
+            (Some(before), None) => backend.plan_delete_tx(rid, before, None).await,
+            (None, None) => return Ok(()),
+        };
+        let applied = match ops {
+            Ok(ops) => shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
+                .await
+                .map_err(Self::io_err),
+            Err(error) => Err(Self::io_err(error)),
+        };
+
+        match delta {
+            Ok(Some((idx, ticket))) => {
+                if let Err(error) = applied {
+                    ticket.release_turn();
+                    return Err(error);
+                }
+                backend.mark_delta_applied(idx);
+                ticket.release_turn();
+                backend.trigger_snapshot_check(&self.info_store);
+                Ok(())
+            }
+            Ok(None) => applied,
+            Err(error) => {
+                applied?;
+                Err(error)
             }
         }
-        .map_err(Self::io_err)
+    }
+
+    async fn index2_on_insert_with_backends(
+        &self,
+        backends: &[Arc<dyn IndexBackend>],
+        rid: &RecordId,
+        rec: &InnerValue,
+        version: u64,
+    ) -> DbResult<()> {
+        for backend in backends {
+            self.apply_direct_index2_change(backend, *rid, None, Some(rec), version)
+                .await?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) async fn index2_on_insert(&self, rid: &RecordId, rec: &InnerValue) -> DbResult<()> {
-        self.index2_on_insert_versioned(rid, rec, 0, false).await
+        self.index2_on_insert_versioned(rid, rec, 0).await
     }
 
     pub(crate) async fn index2_on_insert_versioned(
@@ -103,44 +160,10 @@ impl TableManager {
         rid: &RecordId,
         rec: &InnerValue,
         version: u64,
-        fresh: bool,
     ) -> DbResult<()> {
         let backends = self.index2_registry.all_backends().await;
-        self.index2_on_insert_with_backends(&backends, rid, rec, version, fresh)
+        self.index2_on_insert_with_backends(&backends, rid, rec, version)
             .await
-    }
-
-    /// Reuse the registry snapshot across all records in a batch.
-    async fn index2_on_insert_with_backends(
-        &self,
-        backends: &[Arc<dyn IndexBackend>],
-        rid: &RecordId,
-        rec: &InnerValue,
-        version: u64,
-        fresh: bool,
-    ) -> DbResult<()> {
-        for backend in backends {
-            let delta = self
-                .direct_delta(backend, *rid, None, Some(rec), fresh, version)
-                .await?;
-            // The planner needs its own scope even without a logged projection.
-            let pin = backend.pin_vector_rows(&[], &[*rid]);
-            let plan = backend.plan_insert_versioned(*rid, rec, version);
-            let ops = if let Some(pin) = &pin {
-                pin.scope(plan).await
-            } else {
-                plan.await
-            }
-            .map_err(Self::io_err)?;
-            shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
-                .await
-                .map_err(Self::io_err)?;
-            if let Some((idx, _turn)) = delta {
-                backend.mark_delta_applied(idx);
-                backend.trigger_snapshot_check(&self.info_store);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) async fn index2_on_update_versioned(
@@ -150,26 +173,11 @@ impl TableManager {
         new: &InnerValue,
         version: u64,
     ) -> DbResult<()> {
-        for backend in self.index2_registry.all_backends().await {
-            let delta = self
-                .direct_delta(&backend, *rid, Some(old), Some(new), false, version)
+        // Capture the registry snapshot before mutating through any planner.
+        let backends = self.index2_registry.all_backends().await;
+        for backend in backends {
+            self.apply_direct_index2_change(&backend, *rid, Some(old), Some(new), version)
                 .await?;
-            // The planner needs its own scope even without a logged projection.
-            let pin = backend.pin_vector_rows(&[], &[*rid]);
-            let plan = backend.plan_update_versioned(*rid, old, new, version);
-            let ops = if let Some(pin) = &pin {
-                pin.scope(plan).await
-            } else {
-                plan.await
-            }
-            .map_err(Self::io_err)?;
-            shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
-                .await
-                .map_err(Self::io_err)?;
-            if let Some((idx, _turn)) = delta {
-                backend.mark_delta_applied(idx);
-                backend.trigger_snapshot_check(&self.info_store);
-            }
         }
         Ok(())
     }
@@ -180,26 +188,11 @@ impl TableManager {
         rec: &InnerValue,
         version: u64,
     ) -> DbResult<()> {
-        for backend in self.index2_registry.all_backends().await {
-            let delta = self
-                .direct_delta(&backend, *rid, Some(rec), None, false, version)
+        // Capture the registry snapshot before mutating through any planner.
+        let backends = self.index2_registry.all_backends().await;
+        for backend in backends {
+            self.apply_direct_index2_change(&backend, *rid, Some(rec), None, version)
                 .await?;
-            // The planner needs its own scope even without a logged projection.
-            let pin = backend.pin_vector_rows(&[], &[*rid]);
-            let plan = backend.plan_delete_versioned(*rid, rec, version);
-            let ops = if let Some(pin) = &pin {
-                pin.scope(plan).await
-            } else {
-                plan.await
-            }
-            .map_err(Self::io_err)?;
-            shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
-                .await
-                .map_err(Self::io_err)?;
-            if let Some((idx, _turn)) = delta {
-                backend.mark_delta_applied(idx);
-                backend.trigger_snapshot_check(&self.info_store);
-            }
         }
         Ok(())
     }
@@ -436,21 +429,10 @@ impl TableManager {
             self.sorted_indexes
                 .apply_planned_ops(&sorted_ops, batch_version)
                 .await?;
-            // Hoist the `all_backends()` walk out of the per-record loop below —
-            // see `index2_on_insert_with_backends`'s doc: the backend set is
-            // stable for the duration of this batch, so re-walking the registry
-            // once per record (O(records × backends)) is pure waste versus
-            // walking it once and reusing the list (O(backends)).
             let index2_backends = self.index2_registry.all_backends().await;
             for (id, value) in pairs_iter() {
-                self.index2_on_insert_with_backends(
-                    &index2_backends,
-                    id,
-                    value,
-                    batch_version,
-                    true,
-                )
-                .await?;
+                self.index2_on_insert_with_backends(&index2_backends, id, value, batch_version)
+                    .await?;
             }
 
             // 5. Bump the watchdog. Every AUTO_VERIFY_EVERY_N_WRITES

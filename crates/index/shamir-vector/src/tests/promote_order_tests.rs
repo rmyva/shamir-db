@@ -9,7 +9,7 @@ use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_types::core::interner::Interner;
 use tokio::sync::oneshot;
 
-use shamir_index_core::backend::{append_ticket, IndexBackend};
+use shamir_index_core::backend::IndexBackend;
 
 use super::prune::delta_prune_tests::{lcg_vec, make_backend, rid, seed_base_and_open, top1, DIM};
 
@@ -18,6 +18,56 @@ async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("promote-order test stalled — a turn was leaked")
+}
+
+/// An active ticket keeps its chunk's RID set private from recovery; only
+/// dropping it without ack exposes abandoned work, and ack removes it even if
+/// the ticket remains alive after turn release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_vector_deltas_exposes_only_abandoned_unacked_tickets() {
+    let i = Interner::new();
+    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let id = 42;
+    let backend = Arc::new(make_backend(&i, id));
+    seed_base_and_open(&backend, &info_store, id).await;
+    let erased: Arc<dyn IndexBackend> = backend.clone();
+
+    let active_row = (rid(300), lcg_vec(DIM as usize, 300));
+    let (active_idx, active_ticket) = shamir_index_core::append_ticket(
+        Arc::clone(&erased),
+        &info_store,
+        std::slice::from_ref(&active_row),
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(backend.pending_vector_deltas().is_empty());
+    drop(active_ticket);
+    assert_eq!(
+        backend.pending_vector_deltas(),
+        vec![(active_idx, vec![active_row.0])]
+    );
+
+    let acked_row = (rid(301), lcg_vec(DIM as usize, 301));
+    let (acked_idx, acked_ticket) = shamir_index_core::append_ticket(
+        Arc::clone(&erased),
+        &info_store,
+        std::slice::from_ref(&acked_row),
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx));
+    acked_ticket.release_turn();
+    assert!(
+        backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx),
+        "release alone must not expose an active ticket"
+    );
+    backend.mark_delta_applied(acked_idx);
+    drop(acked_ticket);
+    assert!(backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx));
 }
 
 /// (e) a dropped/cancelled ticket releases the turn: a ticket that never
@@ -40,25 +90,27 @@ async fn rv_index_l3b_promote_order_cancelled_ticket_releases_turn() {
     // Chunk idx0 gets a ticket whose commit future is "cancelled": drop it
     // without ever promoting.
     let x = (rid(100), lcg_vec(DIM as usize, 100));
-    let (idx0, cancelled) =
-        append_ticket(backend.clone(), &info_store, std::slice::from_ref(&x), &[])
-            .await
-            .unwrap()
-            .expect("a non-empty promote must reserve a chunk");
-    assert!(backend.row_order.tracked(x.0));
+    let idx0 = backend
+        .append_vector_delta(&info_store, std::slice::from_ref(&x), &[])
+        .await
+        .unwrap()
+        .expect("a non-empty promote must reserve a chunk");
+    let erased: Arc<dyn IndexBackend> = backend.clone();
+    let cancelled = shamir_index_core::promote_ticket(Arc::clone(&erased), idx0);
     drop(cancelled);
-    assert!(!backend.row_order.tracked(x.0));
 
     // A later transaction appends the next chunk and promotes: it must NOT
     // wait behind the cancelled ticket's index.
-    let (idx1, ticket) = append_ticket(backend.clone(), &info_store, std::slice::from_ref(&x), &[])
+    let idx1 = backend
+        .append_vector_delta(&info_store, std::slice::from_ref(&x), &[])
         .await
         .unwrap()
         .expect("a non-empty promote must reserve a chunk");
     assert_eq!(idx1, idx0 + 1, "chunk indices are contiguous");
+    let ticket = shamir_index_core::promote_ticket(erased, idx1);
     within(ticket.wait_turn()).await;
     ticket
-        .promote(std::slice::from_ref(&x), &[], 1)
+        .promote(std::slice::from_ref(&x), &[])
         .await
         .expect("the promoted batch must apply cleanly inside the turn");
     drop(ticket);
@@ -165,9 +217,13 @@ async fn rv_index_l3b_promote_order_cancelled_append_releases_turn() {
         let info_store = Arc::clone(&info_store);
         let x = x.clone();
         async move {
-            append_ticket(erased, &info_store, std::slice::from_ref(&x), &[])
-                .await
-                .map(|chunk| chunk.map(|(idx, _)| idx))
+            IndexBackend::append_vector_delta(
+                erased.as_ref(),
+                &info_store,
+                std::slice::from_ref(&x),
+                &[],
+            )
+            .await
         }
     });
     // Deterministic park: the append future is now suspended in `set`.
@@ -175,44 +231,28 @@ async fn rv_index_l3b_promote_order_cancelled_append_releases_turn() {
     // Cancel the append: `JoinHandle::drop` only detaches, so `abort()` is
     // required to actually drop the future at its suspension point inside
     // `set`, running the append-local Drop guard (never marked applied).
-    assert!(backend.row_order.tracked(x.0));
     task.abort();
-    assert!(within(task).await.unwrap_err().is_cancelled());
-    assert!(!backend.row_order.tracked(x.0));
 
     // A later transaction appends the next chunk with a normal store flow
     // (shim disarmed: `reached_tx` was consumed) and must NOT wait forever.
-    let (idx1, ticket) = within(append_ticket(
-        erased,
+    // Ticket stays alive through graph reconciliation to exercise release/ack/drop ordering.
+    let (idx1, ticket) = shamir_index_core::append_ticket(
+        Arc::clone(&erased),
         &info_store,
         std::slice::from_ref(&x),
         &[],
-    ))
+    )
     .await
     .unwrap()
-    .expect("a non-empty promote must reserve a chunk");
-    assert_eq!(
-        idx1,
-        start + 1,
-        "the cancelled append reserved `start` (released, never acked); the \
-         surviving append must take the NEXT index"
-    );
+    .unwrap();
+    assert_eq!(idx1, start + 1);
     within(ticket.wait_turn()).await;
     ticket
-        .promote(std::slice::from_ref(&x), &[], 1)
+        .promote(std::slice::from_ref(&x), &[])
         .await
         .expect("the promoted batch must apply cleanly inside the turn");
-    ticket.release_turn();
-    // The surviving chunk is acked, but the CANCELLED chunk (`start`) was
-    // released WITHOUT ever being acknowledged — it stays replayable and
-    // blocks the contiguous applied prefix at `start` (not start+2).
+    assert_eq!(backend.pending_vector_deltas(), vec![(start, vec![x.0])]);
     backend.mark_delta_applied(idx1);
-    assert_eq!(
-        backend.applied_prefix(),
-        start,
-        "the cancelled append's chunk must stay UNACKNOWLEDGED — released but \
-         never acked, so the contiguous prefix cannot pass it"
-    );
 
     // The promotion actually reached the live graph.
     assert_eq!(top1(&backend, 200).await, rid(200));

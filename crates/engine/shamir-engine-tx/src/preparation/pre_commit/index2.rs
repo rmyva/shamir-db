@@ -203,6 +203,18 @@ pub(super) async fn rederive_index2_ops_post_stage(
                 Some(staging) => staging.snapshot_ops(),
                 None => Vec::new(),
             };
+            let mut staged_vector_ids: shamir_collections::TFxSet<RecordId> = tx
+                .staged_vectors_for(table_token)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(rid, _)| *rid)
+                .chain(
+                    tx.staged_vector_deletes_for(table_token)
+                        .unwrap_or(&[])
+                        .iter()
+                        .copied(),
+                )
+                .collect();
             let mut appended: Vec<(u64, IndexWriteOp)> = Vec::new();
             if !new_backends.is_empty() {
                 for kvop in staged_ops {
@@ -271,20 +283,34 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                         // stage_vectors from table_manager_tx_ops:
                                         // if old carried a vector and new does not,
                                         // stage a delete; otherwise stage the new.
-                                        if is_vector_backend(backend) {
-                                            if backend.staged_vector(rid, &old_rec).await.is_some()
-                                                && backend
-                                                    .staged_vector(rid, &new_rec)
-                                                    .await
-                                                    .is_none()
-                                            {
-                                                tx.stage_vector_delete(table_token, rid);
-                                            }
-                                            if restage_vectors.contains(&backend.descriptor().id) {
-                                                if let Some(vec) =
-                                                    backend.staged_vector(rid, &new_rec).await
-                                                {
-                                                    tx.stage_vector(table_token, rid, vec);
+                                        if is_vector_backend(backend)
+                                            && !staged_vector_ids.contains(&rid)
+                                        {
+                                            let is_new_backend =
+                                                restage_vectors.contains(&backend.descriptor().id);
+                                            let old_vector =
+                                                backend.staged_vector(rid, &old_rec).await;
+                                            let new_vector =
+                                                backend.staged_vector(rid, &new_rec).await;
+                                            if is_new_backend || old_vector != new_vector {
+                                                match new_vector {
+                                                    Some(vector) => stage_vector_if_missing(
+                                                        tx,
+                                                        table_token,
+                                                        rid,
+                                                        Some(vector),
+                                                        &mut staged_vector_ids,
+                                                    ),
+                                                    None if old_vector.is_some() => {
+                                                        stage_vector_if_missing(
+                                                            tx,
+                                                            table_token,
+                                                            rid,
+                                                            None,
+                                                            &mut staged_vector_ids,
+                                                        );
+                                                    }
+                                                    None => {}
                                                 }
                                             }
                                         }
@@ -308,16 +334,21 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                         stamp_index2_ops_provenance(reg, backend, &mut ops).await;
                                         appended
                                             .extend(ops.into_iter().map(|op| (table_token, op)));
-                                        // F-50 Step 2 (#870, Part B): re-derive staged
-                                        // vector for a new vector backend (insert case).
-                                        // Mirror stage_vectors from table_manager_tx_ops.
                                         if is_vector_backend(backend)
-                                            && restage_vectors.contains(&backend.descriptor().id)
+                                            && !staged_vector_ids.contains(&rid)
+                                            && (restage_vectors.contains(&backend.descriptor().id)
+                                                || changed.contains(&tbl, k.as_slice()))
                                         {
-                                            if let Some(vec) =
+                                            if let Some(vector) =
                                                 backend.staged_vector(rid, &new_rec).await
                                             {
-                                                tx.stage_vector(table_token, rid, vec);
+                                                stage_vector_if_missing(
+                                                    tx,
+                                                    table_token,
+                                                    rid,
+                                                    Some(vector),
+                                                    &mut staged_vector_ids,
+                                                );
                                             }
                                         }
                                     }
@@ -366,9 +397,16 @@ pub(super) async fn rederive_index2_ops_post_stage(
                                     // vector delete for a new vector backend.
                                     // Mirror stage_vector_delete.
                                     if is_vector_backend(backend)
+                                        && !staged_vector_ids.contains(&rid)
                                         && backend.staged_vector(rid, &old_rec).await.is_some()
                                     {
-                                        tx.stage_vector_delete(table_token, rid);
+                                        stage_vector_if_missing(
+                                            tx,
+                                            table_token,
+                                            rid,
+                                            None,
+                                            &mut staged_vector_ids,
+                                        );
                                     }
                                 }
                             }
@@ -573,6 +611,29 @@ pub(super) async fn rederive_index2_ops_post_stage(
     }
 
     Ok(())
+}
+
+/// Stage a row's vector image only when no sidecar operation already owns it.
+fn stage_vector_if_missing(
+    tx: &mut TxContext,
+    table_token: u64,
+    rid: RecordId,
+    vector: Option<Vec<f32>>,
+    staged_ids: &mut shamir_collections::TFxSet<RecordId>,
+) {
+    if !staged_ids.insert(rid) {
+        return;
+    }
+    match vector {
+        Some(vector) => tx.stage_vector(table_token, rid, vector),
+        // `staged_ids` proves this RID is not in either sidecar, so avoid
+        // `stage_vector_delete`'s full vector-list retain on every row.
+        None => tx
+            .staged_vector_deletes
+            .entry(table_token)
+            .or_default()
+            .push(rid),
+    }
 }
 
 /// F-50 Step 2 (#870): true when `backend`'s descriptor kind is Vector. Used

@@ -615,12 +615,8 @@ impl From<DbError> for SnapshotError {
 // Dump path
 // ============================================================================
 
-/// Dump a fresh initial generation (zero on a fresh keyspace; subsequent
-/// generations are selected after reading the manifest). Callers needing the
-/// actual selected value must read the manifest afterward.
-///
-/// Dump files are streamed using small transactions so source files and all
-/// serialized chunks are never retained together.
+/// Dump a fresh initial generation. Callers needing the selected generation
+/// read the manifest afterward; streaming keeps dump memory bounded.
 pub async fn dump_snapshot(
     adapter: &HnswAdapter,
     store: &Arc<dyn Store>,
@@ -629,22 +625,27 @@ pub async fn dump_snapshot(
     dump_snapshot_with_gen(adapter, store, keyspace, 0).await
 }
 
-/// The explicit generation is a requested value. If it is the verified active
-/// generation, the writer selects its checked successor to avoid overwriting
-/// records the published manifest still references. Readers needing the actual
-/// published generation must use `read_manifest`.
-///
-/// V5.3 (#412): For a fitted quantized adapter (`adapter.is_quantized()`),
-/// this dumps the u8 graph into a SECOND pair of chunk sections
-/// (`qgraph`/`qdata`) under the same generation AND stamps the quantizer
-/// params into the sidecar (`quantization = Some(postcard(QuantMeta))`). For
-/// a non-quantized adapter, the dump is identical to the pre-#412 codec
-/// (only `graph`/`data` sections, `quantization = None`).
+/// Explicit generation; if it matches the verified active generation, the
+/// checked successor is selected. Read the manifest for the published value.
+/// Fitted SQ8 adapters dump u8 graph chunks and quantizer metadata; other
+/// adapters use the f32 graph sections.
 pub async fn dump_snapshot_with_gen(
     adapter: &HnswAdapter,
     store: &Arc<dyn Store>,
     keyspace: &str,
     gen: u32,
+) -> Result<(), SnapshotError> {
+    dump_snapshot_with_gen_and_boundary(adapter, store, keyspace, gen, 0).await
+}
+
+/// Publish with a verified replay boundary, preserving it if generation flip
+/// is interrupted before final prune completion.
+pub(crate) async fn dump_snapshot_with_gen_and_boundary(
+    adapter: &HnswAdapter,
+    store: &Arc<dyn Store>,
+    keyspace: &str,
+    gen: u32,
+    delta_applied_upto: u64,
 ) -> Result<(), SnapshotError> {
     // The parts below are read one after another: a fit in between would leave
     // a snapshot whose maps and graph belong to different representations.
@@ -866,10 +867,7 @@ pub async fn dump_snapshot_with_gen(
         qdata_chunks,
         basename: basename.clone(),
         qbasename,
-        // V2.1 dumps (gen 0, no delta log in play) carry `delta_applied_upto
-        // = 0`. The generation-flip path (`flip_generation`) overrides this
-        // with the index of the last delta chunk it just absorbed + pruned.
-        delta_applied_upto: 0,
+        delta_applied_upto,
     };
     let manifest_bytes = encode_manifest(&manifest)?;
 

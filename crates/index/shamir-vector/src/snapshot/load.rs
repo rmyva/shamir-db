@@ -860,6 +860,7 @@ pub async fn flip_generation(
     old_chunks: OldGenerationChunks,
     new_manifest: SnapshotManifest,
     new_delta_applied_upto: u64,
+    previous_delta_applied_upto: u64,
 ) -> Result<(), SnapshotError> {
     // Publish the new metadata before pruning so a prune failure cannot undo the flip.
     publish_manifest_without_prune(store, keyspace, new_manifest).await?;
@@ -879,7 +880,7 @@ pub async fn flip_generation(
         }
     }
     ops.push(KvOp::Remove(sidecar_key(keyspace, old_gen)));
-    for idx in 0..new_delta_applied_upto {
+    for idx in previous_delta_applied_upto..new_delta_applied_upto {
         ops.push(KvOp::Remove(delta_chunk_key(keyspace, idx)));
         if ops.len() == MAINT_SCAN_BATCH {
             store.transact(std::mem::take(&mut ops)).await?;

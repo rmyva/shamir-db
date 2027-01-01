@@ -492,6 +492,7 @@ async fn rv_index_07424ef0_flip_prunes_old_quantized_generation_chunks() {
         },
         written,
         0,
+        old.delta_applied_upto,
     )
     .await
     .unwrap();

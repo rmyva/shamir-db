@@ -14,7 +14,6 @@
 
 use crate::adapter::{SearchOpts, VectorAdapter, VectorError};
 use crate::simd::{dot_product, l2_squared};
-use crate::vector_backend::row_order;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use shamir_collections::TFxMap;
@@ -268,12 +267,10 @@ impl VectorAdapter for BruteForceAdapter {
                 got: vec.len() as u32,
             });
         }
-        let permit = self
-            .write_tx
-            .reserve()
+        self.write_tx
+            .send(WriteOp::Upsert(rid, vec.to_vec()))
             .await
             .map_err(|_| VectorError::Internal("actor stopped".into()))?;
-        row_order::enqueue(rid, || permit.send(WriteOp::Upsert(rid, vec.to_vec())));
         // Yield to let the actor make progress — not guaranteed but
         // helps single-threaded tests observe the write soon. Kept
         // for behavioural parity with the previous impl.
@@ -282,12 +279,10 @@ impl VectorAdapter for BruteForceAdapter {
     }
 
     async fn delete(&self, rid: RecordId) -> Result<(), VectorError> {
-        let permit = self
-            .write_tx
-            .reserve()
+        self.write_tx
+            .send(WriteOp::Delete(rid))
             .await
             .map_err(|_| VectorError::Internal("actor stopped".into()))?;
-        row_order::enqueue(rid, || permit.send(WriteOp::Delete(rid)));
         tokio::task::yield_now().await;
         Ok(())
     }

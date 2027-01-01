@@ -309,6 +309,7 @@ async fn generation_flip_advances_manifest_and_prunes_old_delta() {
         },
         final_manifest,
         3,
+        manifest_before.delta_applied_upto,
     )
     .await
     .unwrap();
@@ -545,6 +546,7 @@ async fn crash_between_flip_and_prune_leaves_orphans_but_load_is_correct() {
         },
         final_manifest,
         2,
+        current.delta_applied_upto,
     )
     .await
     .unwrap();

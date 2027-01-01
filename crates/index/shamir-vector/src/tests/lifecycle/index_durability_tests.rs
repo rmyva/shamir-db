@@ -391,6 +391,7 @@ async fn rv_index_2f3cbca3_reopen_reseed_respects_absorption_watermark() {
         },
         final_manifest,
         3,
+        m0.delta_applied_upto,
     )
     .await
     .unwrap();
@@ -534,6 +535,7 @@ async fn seed_pruned_boundary_3(info_store: &Arc<dyn Store>, keyspace: &str) -> 
         },
         published.clone(),
         3,
+        m0.delta_applied_upto,
     )
     .await
     .unwrap();

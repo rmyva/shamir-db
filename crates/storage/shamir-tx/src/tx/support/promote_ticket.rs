@@ -16,6 +16,8 @@ use std::sync::{Arc, OnceLock};
 
 /// One backend's live delta chunk inside the promote turnstile.
 pub trait VectorPromoteTurn: Send + Sync {
+    fn backend_id(&self) -> u32;
+    fn delta_idx(&self) -> Option<u64>;
     /// Block until every earlier-reserved chunk on this backend has finished
     /// its promote (or released its turn). Called BEFORE `enter_write`.
     fn wait_turn<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -25,24 +27,29 @@ pub trait VectorPromoteTurn: Send + Sync {
         &'a self,
         vecs: &'a [(RecordId, Vec<f32>)],
         deleted: &'a [RecordId],
-        commit_version: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
     /// Release the turn: finished-set insert + advance + notify. Sync so a
     /// ticket `Drop` can call it (covers failed promotes and cancelled
     /// commit futures). Releasing does NOT acknowledge the chunk — the
     /// prune prefix stays below it.
     fn release_turn(&self);
+    /// The type-erased owner was dropped without a successful acknowledgement.
+    /// Backends may retain this chunk for later reconciliation. Called only by
+    /// `VectorPromoteTicket::drop`, not by an ordinary turn release.
+    fn abandon(&self) {}
 }
 
 /// Single-owner Drop-guard ticket for one chunk's promote turn.
 ///
 /// NOT `Clone` (RV finding 4): the ticket is the sole owner of its turn, so
-/// `Drop` releases exactly once and an explicit [`Self::release_turn`]
-/// consumes the turn (the `released` flag), making the later `Drop` a
-/// no-op. State is two atomics, NO mutex (RV finding 5 — no lock may sit
-/// per commit in the ticket): a `OnceLock` holds the turn (set exactly once
-/// in [`Self::new`], read-only afterwards) and an `AtomicBool` `released`
-/// flag consumed exactly once by `release_turn` via `swap`. A released
+/// `Drop` asks the backend to retain unacknowledged IDs as abandoned and
+/// releases exactly once. An explicit [`Self::release_turn`] releases only the
+/// turn; it does NOT acknowledge, because the engine runs a separate ack closure
+/// after release while this ticket can still be alive. State is two atomics,
+/// NO mutex (RV finding 5 — no lock may sit per commit in the ticket): a
+/// `OnceLock` holds the turn (set exactly once in [`Self::new`], read-only
+/// afterwards) and an `AtomicBool` `released` flag consumed exactly once by
+/// `release_turn` via `swap`. A released
 /// ticket's `promote` returns an ERROR ("promote ticket already released")
 /// — NEVER a silent `Ok(())` (RV finding 1): a caller that retries a failed
 /// promote with an already-released ticket must see the failure propagate,
@@ -62,6 +69,14 @@ impl VectorPromoteTicket {
             turn: cell,
             released: AtomicBool::new(false),
         }
+    }
+
+    pub fn backend_id(&self) -> u32 {
+        self.turn.get().map_or(0, |turn| turn.backend_id())
+    }
+
+    pub fn delta_idx(&self) -> Option<u64> {
+        self.turn.get().and_then(|turn| turn.delta_idx())
     }
 
     /// Wait for this chunk's promote turn (ordered, no missed wakeups).
@@ -84,13 +99,12 @@ impl VectorPromoteTicket {
         &self,
         vecs: &[(RecordId, Vec<f32>)],
         deleted: &[RecordId],
-        commit_version: u64,
     ) -> Result<(), String> {
         if self.released.load(Ordering::Acquire) {
             return Err("promote ticket already released".into());
         }
         match self.turn.get() {
-            Some(t) => t.promote(vecs, deleted, commit_version).await,
+            Some(t) => t.promote(vecs, deleted).await,
             None => Err("promote ticket has no turn".into()),
         }
     }
@@ -109,6 +123,9 @@ impl VectorPromoteTicket {
 
 impl std::ops::Drop for VectorPromoteTicket {
     fn drop(&mut self) {
+        if let Some(turn) = self.turn.get() {
+            turn.abandon();
+        }
         self.release_turn();
     }
 }

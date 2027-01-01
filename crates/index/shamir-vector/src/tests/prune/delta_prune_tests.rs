@@ -15,17 +15,25 @@ use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::snapshot::{self, SnapshotManifest};
 use crate::vector_backend::{run_background_compaction, VectorBackend};
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::Stream;
 use shamir_index_core::backend::{IndexBackend, IndexQuery, IndexResult};
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::kind::{IndexKind, VectorBackendRef, VectorConfig, VectorMetric};
+use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
+use shamir_storage::types::{RecordKey, Store};
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::record_id::RecordId;
 use smallvec::SmallVec;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub(crate) const DIM: u32 = 16;
+
+type TestStream = Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>>;
 
 fn intern(i: &Interner, s: &str) -> u64 {
     match i.touch_ind(s).unwrap() {
@@ -314,6 +322,164 @@ async fn rv_index_l3_delta_prune_acked_chunk_absorbed_and_pruned() {
 
     let reloaded = restart(&i, id, &info_store).await;
     assert_eq!(top1(&reloaded, 100).await, rid(100));
+}
+
+struct FailAfterIntermediateManifest {
+    inner: Arc<dyn Store>,
+    key: String,
+    manifest_reads: AtomicUsize,
+}
+
+#[async_trait]
+impl Store for FailAfterIntermediateManifest {
+    async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(value).await
+    }
+
+    async fn set(&self, key: RecordKey, value: Bytes) -> DbResult<bool> {
+        self.inner.set(key, value).await
+    }
+
+    async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
+        if key.as_ref() == self.key.as_bytes()
+            && self.manifest_reads.fetch_add(1, Ordering::SeqCst) == 2
+        {
+            return Err(DbError::Storage(
+                "injected stop after intermediate snapshot publication".into(),
+            ));
+        }
+        self.inner.get(key).await
+    }
+
+    async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        self.inner.remove(key).await
+    }
+
+    fn iter_stream(&self, batch_size: usize) -> TestStream {
+        self.inner.iter_stream(batch_size)
+    }
+
+    fn scan_prefix_stream(&self, prefix: Bytes, batch_size: usize) -> TestStream {
+        self.inner.scan_prefix_stream(prefix, batch_size)
+    }
+}
+
+/// `dump_snapshot_with_gen_and_boundary` published the old manifest's
+/// watermark before the deliberately injected post-publication failure.
+#[tokio::test]
+async fn interrupted_intermediate_dump_does_not_replay_stale_retained_delta() {
+    let i = Interner::new();
+    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let id = 35;
+    let keyspace = format!("__vec_snap__{id}");
+    let backend = make_backend(&i, id);
+    seed_base_and_open(&backend, &info_store, id).await;
+
+    let absorbed = (rid(100), lcg_vec(DIM as usize, 100));
+    let idx = backend
+        .append_vector_delta(&info_store, std::slice::from_ref(&absorbed), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    backend
+        .apply_staged_vectors(std::slice::from_ref(&absorbed))
+        .await
+        .unwrap();
+    backend.mark_delta_applied(idx);
+    backend.snapshot_now(&info_store).await.unwrap();
+    let previous = manifest(&keyspace, &info_store).await;
+    assert_eq!(previous.delta_applied_upto, idx + 1);
+    assert!(!chunk_present(&keyspace, idx, &info_store).await);
+
+    // Model a key left behind by an interrupted earlier prune. Its valid
+    // delete is stale: the current snapshot already contains the upsert.
+    snapshot::append_delta(
+        &info_store,
+        &keyspace,
+        idx,
+        &[snapshot::DeltaOp::Delete(absorbed.0)],
+    )
+    .await
+    .unwrap();
+
+    // Publish the generation dump, then stop before the final flip/prune —
+    // exactly the crash window the old zero-boundary intermediate manifest
+    // exposed to recovery.
+    let interrupting_store: Arc<dyn Store> = Arc::new(FailAfterIntermediateManifest {
+        inner: Arc::clone(&info_store),
+        key: format!("{keyspace}.manifest"),
+        manifest_reads: AtomicUsize::new(0),
+    });
+    backend
+        .snapshot_now(&interrupting_store)
+        .await
+        .expect_err("the injected post-publication failure must interrupt the flip");
+    let interrupted = manifest(&keyspace, &info_store).await;
+    assert_eq!(interrupted.delta_applied_upto, previous.delta_applied_upto);
+    assert!(chunk_present(&keyspace, idx, &info_store).await);
+
+    // A new backend recovers using the intermediate manifest's boundary; the
+    // stale delete must not be replayed over the snapshot graph.
+    let restarted = restart(&i, id, &info_store).await;
+    assert_eq!(top1(&restarted, 100).await, absorbed.0);
+}
+
+/// F5 regression: a later snapshot prunes only delta chunks newly covered
+/// beyond the prior manifest boundary. A stale key below that boundary may
+/// remain after an interrupted prune and must not be removed by another flip.
+#[tokio::test]
+async fn rv_index_l3_delta_prune_never_deletes_prior_manifest_boundary() {
+    let i = Interner::new();
+    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let id = 34;
+    let keyspace = format!("__vec_snap__{id}");
+    let backend = make_backend(&i, id);
+    seed_base_and_open(&backend, &info_store, id).await;
+
+    let first = (rid(100), lcg_vec(DIM as usize, 100));
+    let idx_first = backend
+        .append_vector_delta(&info_store, std::slice::from_ref(&first), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    backend
+        .apply_staged_vectors(std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    backend.mark_delta_applied(idx_first);
+    backend.snapshot_now(&info_store).await.unwrap();
+    let prior = manifest(&keyspace, &info_store).await.delta_applied_upto;
+    assert_eq!(prior, idx_first + 1);
+    assert!(!chunk_present(&keyspace, idx_first, &info_store).await);
+
+    // Model an earlier prune interrupted after publishing its boundary.
+    info_store
+        .set(
+            bytes::Bytes::from(format!("{keyspace}.delta.{idx_first:010}")).into(),
+            bytes::Bytes::from_static(b"stale"),
+        )
+        .await
+        .unwrap();
+
+    let second = (rid(101), lcg_vec(DIM as usize, 101));
+    let idx_second = backend
+        .append_vector_delta(&info_store, std::slice::from_ref(&second), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    backend
+        .apply_staged_vectors(std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    backend.mark_delta_applied(idx_second);
+    backend.snapshot_now(&info_store).await.unwrap();
+
+    assert_eq!(
+        manifest(&keyspace, &info_store).await.delta_applied_upto,
+        idx_second + 1
+    );
+    assert!(chunk_present(&keyspace, idx_first, &info_store).await);
+    assert!(!chunk_present(&keyspace, idx_second, &info_store).await);
 }
 
 /// (e): the post-compaction snapshot uses the SAME applied-prefix boundary.

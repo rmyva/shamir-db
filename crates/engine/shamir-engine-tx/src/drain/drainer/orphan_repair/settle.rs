@@ -18,31 +18,40 @@ pub(in crate::tx::drain::drainer) struct Promotion {
     backend: Arc<dyn shamir_index::IndexBackend>,
     chunk: Option<u64>,
     turn: Option<shamir_tx::VectorPromoteTicket>,
+    table: TableManager,
     version: u64,
     vecs: Vec<(RecordId, Vec<f32>)>,
     deleted: Vec<RecordId>,
 }
 
 impl Promotion {
-    // Consume one ticket at a time in commit order. Never retain a finished
-    // turn while waiting on another backend, including on error or unwind.
+    // Reconcile through the table while the original promote turn is held.
+    // A failure drops the ticket, registering the unacknowledged chunk before
+    // the next writer can acquire its turn.
     pub(in crate::tx::drain::drainer) async fn apply(self) -> DbResult<()> {
-        if let Some(ticket) = &self.turn {
-            ticket.wait_turn().await;
-            ticket
-                .promote(&self.vecs, &self.deleted, self.version)
-                .await
-                .map_err(DbError::Internal)?;
-        } else {
-            self.backend
-                .apply_staged_vector_batch(&self.vecs, &self.deleted, self.version)
-                .await
-                .map_err(DbError::from)?;
+        if let Some(turn) = &self.turn {
+            turn.wait_turn().await;
         }
+        let applied = self
+            .table
+            .put_row_vectors(
+                &self.backend,
+                self.version,
+                &self.vecs,
+                &self.deleted,
+                None,
+            )
+            .await;
+        applied?;
         if let Some(idx) = self.chunk {
             self.backend.mark_delta_applied(idx);
         }
-        Ok(())
+        if let Some(turn) = &self.turn {
+            turn.release_turn();
+        }
+        self.table
+            .settle_orphan_vector_deltas(&self.backend, &[])
+            .await
     }
 }
 
@@ -102,7 +111,9 @@ pub(in crate::tx::drain::drainer) async fn prepare_vectors(
             .await?;
         record_vector_rows(store, version, rows.keys().copied()).await?;
     }
-    backends.sort_by_key(|b| b.descriptor().id);
+    // Reserve the orphan's turn before any later writer can enter. The
+    // ticket stays owned until graph reconciliation and acknowledgement.
+    backends.sort_by_key(|backend| backend.descriptor().id);
     for backend in backends {
         let mut vecs = Vec::new();
         let mut deleted = Vec::new();
@@ -112,21 +123,23 @@ pub(in crate::tx::drain::drainer) async fn prepare_vectors(
                 None => deleted.push(id),
             }
         }
-        let (chunk, turn) =
-            match shamir_index::append_ticket(backend.clone(), store, &vecs, &deleted)
-                .await
-                .map_err(DbError::from)?
-            {
-                Some((idx, ticket)) => (Some(idx), Some(ticket)),
-                None => (
-                    None,
-                    shamir_index::backend::fallback_ticket(backend.clone(), &vecs, &deleted),
-                ),
-            };
+        let (chunk, turn) = match shamir_index::append_ticket(
+            backend.clone(),
+            store,
+            &vecs,
+            &deleted,
+        )
+        .await
+        .map_err(DbError::from)?
+        {
+            Some((idx, ticket)) => (Some(idx), Some(ticket)),
+            None => (None, None),
+        };
         pending.push(Promotion {
             backend,
             chunk,
             turn,
+            table: table.clone(),
             version,
             vecs,
             deleted,

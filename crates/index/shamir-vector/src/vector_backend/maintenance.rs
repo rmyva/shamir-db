@@ -109,19 +109,21 @@ pub(super) async fn run_background_snapshot(
     // `docs/dev-artifacts/design/bincode-to-postcard.md`), without trusting
     // any chunk counts.
     let mut recovery = false;
-    let (old_gen, old_graph_chunks, old_data_chunks, old_qgraph_chunks, old_qdata_chunks): (
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-    ) = match snapshot::read_manifest(info_store, keyspace).await {
+    let (
+        old_gen,
+        old_graph_chunks,
+        old_data_chunks,
+        old_qgraph_chunks,
+        old_qdata_chunks,
+        old_delta_applied_upto,
+    ): (u32, u32, u32, u32, u32, u64) = match snapshot::read_manifest(info_store, keyspace).await {
         Ok(m) => (
             m.gen,
             m.graph_chunks,
             m.data_chunks,
             m.qgraph_chunks,
             m.qdata_chunks,
+            m.delta_applied_upto,
         ),
         Err(
             SnapshotError::NotFound
@@ -129,7 +131,7 @@ pub(super) async fn run_background_snapshot(
             | SnapshotError::UnsupportedOldFormat(_),
         ) => {
             recovery = true;
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0)
         }
         Err(e) => return Err(e),
     };
@@ -152,24 +154,28 @@ pub(super) async fn run_background_snapshot(
     // (P0, brief 164).
     let new_delta_applied_upto = applied_prefix.load(Ordering::Acquire);
 
-    // Dump the new generation. `dump_snapshot_with_gen` writes the chunks +
-    // sidecar + a manifest for `new_gen` (with `delta_applied_upto = 0`). The
-    // manifest it writes is at the single `manifest_key` slot — so it
-    // OVERWRITES the old manifest. That is fine: `flip_generation` below
-    // rewrites the manifest with the correct `delta_applied_upto` in the same
-    // atomic batch as the prune, so a reader between the dump and the flip
-    // sees `new_gen` with `delta_applied_upto = 0` (replays every delta —
-    // correct, just slower on restart) and a reader after the flip sees the
-    // final state. A crash between the dump and the flip leaves `new_gen`
-    // published with `delta_applied_upto = 0`: the next restart loads
-    // `new_gen` and replays every delta chunk (including the ones the dump
-    // already absorbed) — idempotent under replay (upsert/delete are
-    // last-write-wins), so no corruption, just redundant work.
-    snapshot::dump_snapshot_with_gen(hnsw, info_store, keyspace, new_gen).await?;
+    // Preserve the verified manifest's existing replay boundary in the
+    // intermediate publication. If this dump is interrupted before the flip,
+    // stale retained chunks below that boundary must remain excluded on
+    // recovery. With unverified metadata there is no trusted old boundary, so
+    // use the sampled applied prefix (zero in the recovery path) instead.
+    let publication_delta_applied_upto = if recovery {
+        new_delta_applied_upto
+    } else {
+        old_delta_applied_upto
+    };
+    snapshot::dump_snapshot_with_gen_and_boundary(
+        hnsw,
+        info_store,
+        keyspace,
+        new_gen,
+        publication_delta_applied_upto,
+    )
+    .await?;
 
-    // Re-read the manifest dump_snapshot_with_gen just wrote to recover the
-    // real chunk counts + basename (we don't duplicate the chunk-counting
-    // logic here). Then patch in the correct `delta_applied_upto`.
+    // Re-read the manifest the dump just wrote to recover the real chunk
+    // counts + basename (we don't duplicate the chunk-counting logic here).
+    // Then patch in the newly sampled applied prefix for the final flip.
     let written = snapshot::read_manifest(info_store, keyspace).await?;
     let final_manifest = SnapshotManifest {
         format_version: written.format_version,
@@ -204,24 +210,30 @@ pub(super) async fn run_background_snapshot(
         },
         final_manifest,
         new_delta_applied_upto,
+        old_delta_applied_upto,
     )
     .await
 }
 
 impl VectorBackend {
-    /// P0 delta-prune (brief 164): acknowledge delta chunk `idx` as applied
-    /// to the live graph and advance the contiguous applied prefix across
-    /// the acknowledged run. Out-of-order acknowledgements park in
-    /// `applied_set` until the prefix reaches them; a permanently failed
-    /// (never acknowledged) promotion leaves its chunk un-pruned and
-    /// replayable forever — the boundary simply stays below it.
-    /// Lock-free: `scc::TreeIndex` + a `fetch_update`-style CAS loop on the
-    /// prefix (no mutex on this hot path).
+    pub(super) fn abandon_reserved_vector_delta(&self, idx: u64, ids: &[RecordId]) {
+        self.abandoned_delta_rows.remove_sync(&idx);
+        let _ = self
+            .abandoned_delta_rows
+            .insert_sync(idx, Arc::new(ids.to_vec()));
+    }
+
+    /// Returned abandoned chunks are only acked after reconciliation is complete.
     pub(super) fn ack_delta_applied(&self, idx: u64) {
+        self.unclaimed_delta_rows.remove_sync(&idx);
+        self.ticket_delta_rows.remove_sync(&idx);
+        self.abandoned_delta_rows.remove_sync(&idx);
+        if idx >= self.applied_prefix.load(Ordering::Acquire) {
+            let _ = self.applied_set.insert_sync(idx, ());
+        }
         if idx < self.applied_prefix.load(Ordering::Acquire) {
             return; // already inside the contiguous prefix
         }
-        let _ = self.applied_set.insert_sync(idx, ());
         loop {
             let p = self.applied_prefix.load(Ordering::Acquire);
             if !self.applied_set.contains(&p) {
@@ -836,30 +848,22 @@ impl VectorBackend {
     }
 }
 
-/// Append-local drop guard for a reserved delta chunk index (RV finding 1).
-///
-/// `append_vector_delta` reserves `idx` with a `fetch_add` and then AWAITS
-/// the store write. If the append future is DROPPED mid-await (commit
-/// cancelled) the ticket is never minted — without this guard the reserved
-/// index is never released into the turnstile and every later chunk waits
-/// forever. Armed immediately after the `fetch_add`, disarmed at both
-/// explicit exits (failed write: mark-applied + release + Err; success: the
-/// engine's ticket owns the turn from there). Dropping while still armed
-/// releases the TURN for `idx` (so later chunks proceed) but does NOT mark
-/// the chunk applied — a cancelled write may or may not have landed, so
-/// conservatively the applied prefix stays below it and the chunk key stays
-/// replayable.
+/// `append_vector_delta` reserves `idx` with a `fetch_add` then awaits
+/// storage. Cancellation/error records its RID set as abandoned and
+/// releases the turn hole; success transfers IDs to the promote ticket.
 pub(super) struct DeltaReservationGuard<'a> {
     backend: &'a VectorBackend,
     idx: u64,
+    ids: Vec<RecordId>,
     disarmed: bool,
 }
 
 impl<'a> DeltaReservationGuard<'a> {
-    pub(super) fn arm(backend: &'a VectorBackend, idx: u64) -> Self {
+    pub(super) fn arm(backend: &'a VectorBackend, idx: u64, ids: Vec<RecordId>) -> Self {
         Self {
             backend,
             idx,
+            ids,
             disarmed: false,
         }
     }
@@ -872,6 +876,7 @@ impl<'a> DeltaReservationGuard<'a> {
 impl Drop for DeltaReservationGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed {
+            self.backend.abandon_reserved_vector_delta(self.idx, &self.ids);
             self.backend.turn_release(self.idx);
         }
     }

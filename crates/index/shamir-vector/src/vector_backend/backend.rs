@@ -6,12 +6,11 @@ use crate::adapter::VectorAdapter;
 use crate::admission::{refuse_bad_vector, row_vector, split_admissible, stored_vector, RowVector};
 use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::maintenance::ve;
-use crate::vector_backend::row_order::RowOrderMap;
 use crate::vector_backend::slot::AdapterSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use futures::StreamExt;
-use shamir_index_core::backend::{IndexBackend, IndexError, IndexQuery, IndexResult, VectorPins};
+use shamir_index_core::backend::{IndexBackend, IndexError, IndexQuery, IndexResult};
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::write_ops::IndexWriteOp;
 use shamir_storage::types::Store;
@@ -38,7 +37,6 @@ pub(super) const SNAPSHOT_KEYSPACE_PREFIX: &str = "__vec_snap__";
 pub struct VectorBackend {
     descriptor: IndexDescriptor,
     field_path: Vec<u64>,
-    pub(crate) row_order: RowOrderMap,
     /// Published atomically on snapshot restore and compaction cutover.
     pub(crate) adapter: Arc<ArcSwap<AdapterSlot>>,
     // Weak on purpose (P1 reopen fix): a strong Arc here would keep the
@@ -75,6 +73,12 @@ pub struct VectorBackend {
     /// P0 index promote order — chunk indices released ahead of
     /// `promote_turn` (failed/cancelled); same pattern as `applied_set`.
     pub(super) turn_finished: Arc<scc::TreeIndex<u64, ()>>,
+    /// IDs awaiting transfer into a promote ticket after durable append.
+    pub(super) unclaimed_delta_rows: Arc<scc::TreeIndex<u64, Arc<Vec<RecordId>>>>,
+    /// Active tickets remain registered until ack/drop; rows move to the
+    /// abandoned map only when an unacknowledged ticket is dropped.
+    pub(super) ticket_delta_rows: Arc<scc::TreeIndex<u64, ()>>,
+    pub(super) abandoned_delta_rows: Arc<scc::TreeIndex<u64, Arc<Vec<RecordId>>>>,
     /// P0 index promote order — wake waiters on every turn advance.
     pub(super) turn_notify: Arc<Notify>,
     /// Test seam (stage L3b, round-2 finding 3): one-shot fired when a
@@ -138,7 +142,6 @@ impl VectorBackend {
         Self {
             descriptor,
             field_path,
-            row_order: RowOrderMap::new(),
             adapter: Arc::new(ArcSwap::from(Arc::new(AdapterSlot::live(adapter)))),
             info_store: store_lock,
             full_rebuild_count: AtomicU64::new(0),
@@ -150,6 +153,9 @@ impl VectorBackend {
             applied_set: Arc::new(scc::TreeIndex::new()),
             promote_turn: Arc::new(AtomicU64::new(0)),
             turn_finished: Arc::new(scc::TreeIndex::new()),
+            unclaimed_delta_rows: Arc::new(scc::TreeIndex::new()),
+            ticket_delta_rows: Arc::new(scc::TreeIndex::new()),
+            abandoned_delta_rows: Arc::new(scc::TreeIndex::new()),
             turn_notify: Arc::new(Notify::new()),
             turn_wait_tx: ArcSwapOption::empty(),
             turn_wait_armed: AtomicBool::new(false),
@@ -381,44 +387,6 @@ impl IndexBackend for VectorBackend {
             t.mirror_delete(rid).await;
         }
         lease.finish();
-        Ok(Vec::new())
-    }
-
-    async fn plan_insert_versioned(
-        &self,
-        rid: RecordId,
-        rec: &(dyn RecordRef + Sync + '_),
-        version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        self.validate_write(None, rec)?;
-        self.row_order
-            .direct(self, rid, self.vector_of(rec), version)
-            .await?;
-        Ok(Vec::new())
-    }
-
-    async fn plan_update_versioned(
-        &self,
-        rid: RecordId,
-        old: &(dyn RecordRef + Sync + '_),
-        new: &(dyn RecordRef + Sync + '_),
-        version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        if self.validate_write(Some(old), new)? {
-            self.row_order
-                .direct(self, rid, self.vector_of(new), version)
-                .await?;
-        }
-        Ok(Vec::new())
-    }
-
-    async fn plan_delete_versioned(
-        &self,
-        rid: RecordId,
-        _rec: &(dyn RecordRef + Sync + '_),
-        version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        self.row_order.direct(self, rid, None, version).await?;
         Ok(Vec::new())
     }
 
@@ -888,14 +856,6 @@ impl IndexBackend for VectorBackend {
         }
     }
 
-    fn pin_vector_rows(
-        &self,
-        vecs: &[(RecordId, Vec<f32>)],
-        deleted: &[RecordId],
-    ) -> Option<VectorPins> {
-        Some(VectorPins::new(self.row_order.pin(vecs, deleted)))
-    }
-
     async fn append_vector_delta(
         &self,
         info_store: &Arc<dyn Store>,
@@ -908,6 +868,12 @@ impl IndexBackend for VectorBackend {
         }
         let mut ops: Vec<snapshot::DeltaOp> = Vec::with_capacity(vecs.len() + deleted.len());
         let (admitted, refused) = split_admissible(vecs, self.adapter.load().adapter.dim());
+        let mut chunk_rids = Vec::with_capacity(vecs.len() + deleted.len());
+        chunk_rids.extend(deleted.iter().copied());
+        chunk_rids.extend(refused.iter().copied());
+        chunk_rids.extend(admitted.iter().map(|(rid, _)| *rid));
+        chunk_rids.sort_unstable();
+        chunk_rids.dedup();
         // Live-promotion order (explicit deletes, refused, admitted upserts
         // last): a RID deleted and re-added in one commit must replay as
         // delete-then-upsert, else the replacement is dropped on replay.
@@ -919,30 +885,50 @@ impl IndexBackend for VectorBackend {
         }
         let keyspace = self.snapshot_keyspace();
         let idx = self.next_delta_idx.fetch_add(1, Ordering::AcqRel);
-        // P0 index promote order (RV finding 1): armed IMMEDIATELY after the
-        // reservation, BEFORE the only await. Dropped mid-await, the guard
-        // releases the TURN on the unwind (the chunk is NOT marked applied —
-        // it stays replayable, prefix below it). Disarmed at both explicit
-        // exits that handle the release themselves.
-        let mut reservation = super::maintenance::DeltaReservationGuard::arm(self, idx);
-        if let Err(e) = snapshot::append_delta(info_store, &keyspace, idx, &ops).await {
-            // Nothing was persisted at `idx` (already reserved by the
-            // `fetch_add`): mark it applied so the failed write does not
-            // stall the applied prefix, and release the promote turn so
-            // later chunks are never stuck behind it.
-            self.mark_delta_applied(idx);
+        let mut reservation = super::maintenance::DeltaReservationGuard::arm(
+            self,
+            idx,
+            chunk_rids.clone(),
+        );
+        let append = snapshot::append_delta(info_store, &keyspace, idx, &ops).await;
+        if let Err(e) = append {
+            self.abandon_reserved_vector_delta(idx, &chunk_rids);
             self.release_promote_turn(idx);
             reservation.disarm();
             return Err(match e {
                 SnapshotError::Db(error) => IndexError::Db(error),
                 other => IndexError::Backend(format!("delta append: {other}")),
             });
-        } // P0 index promote order: the engine's Drop-guard ticket (minted right
-          // below, no await between) owns the turn from here on.
-        reservation.disarm();
+        }
         self.delta_count
             .fetch_add(ops.len() as u64, Ordering::AcqRel);
+        let _ = self
+            .unclaimed_delta_rows
+            .insert_sync(idx, Arc::new(chunk_rids));
+        reservation.disarm();
         Ok(Some(idx))
+    }
+
+    /// Return only chunks whose ticket owner has been dropped without ack.
+    fn pending_vector_deltas(&self) -> Vec<(u64, Vec<RecordId>)> {
+        let guard = scc::Guard::new();
+        self.abandoned_delta_rows
+            .iter(&guard)
+            .map(|(idx, ids)| (*idx, ids.as_ref().clone()))
+            .collect()
+    }
+
+    fn vector_delta_ids(&self, idx: u64) -> Option<Arc<Vec<RecordId>>> {
+        let ids = self.unclaimed_delta_rows.peek_with(&idx, |_, ids| Arc::clone(ids))?;
+        self.unclaimed_delta_rows.remove_sync(&idx);
+        let _ = self.ticket_delta_rows.insert_sync(idx, ());
+        Some(ids)
+    }
+
+    fn abandon_vector_delta(&self, idx: u64, ids: &Arc<Vec<RecordId>>) {
+        if self.ticket_delta_rows.remove_sync(&idx) {
+            let _ = self.abandoned_delta_rows.insert_sync(idx, Arc::clone(ids));
+        }
     }
 
     /// P0 index promote order — delegated to the turnstile in [`super::maintenance`].
@@ -964,19 +950,9 @@ impl IndexBackend for VectorBackend {
         self.promote_graph_in_turn(vecs, deleted).await
     }
 
-    async fn apply_staged_vector_batch(
-        &self,
-        vecs: &[(RecordId, Vec<f32>)],
-        deleted: &[RecordId],
-        version: u64,
-    ) -> Result<(), IndexError> {
-        self.row_order
-            .apply_versioned_batch(self, vecs, deleted, version)
-            .await
-    }
-
     /// P0 delta-prune (brief 164) — see [`IndexBackend::mark_delta_applied`].
     fn mark_delta_applied(&self, idx: u64) {
+        self.unclaimed_delta_rows.remove_sync(&idx);
         self.ack_delta_applied(idx);
     }
 

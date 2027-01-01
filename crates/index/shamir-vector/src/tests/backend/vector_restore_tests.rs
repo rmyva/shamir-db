@@ -252,6 +252,7 @@ async fn partial_prune_failure_leaves_valid_manifest_and_skips_absorbed_deltas()
             },
             published.clone(),
             DELTAS,
+            m0.delta_applied_upto,
         )
         .await
         .is_err(),

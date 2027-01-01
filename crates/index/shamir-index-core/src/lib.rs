@@ -26,7 +26,9 @@ pub mod model;
 pub mod search_opts;
 pub mod tokenizer;
 
-pub use backend::{append_ticket, FtsMode, IndexBackend, IndexError, IndexQuery, IndexResult};
+pub use backend::{
+    append_ticket, promote_ticket, FtsMode, IndexBackend, IndexError, IndexQuery, IndexResult,
+};
 pub use model::descriptor;
 pub use model::descriptor::IndexDescriptor;
 pub use model::kind;

@@ -390,16 +390,15 @@ impl Drainer {
         // A later truncation error cannot undo publication. Finish all settled
         // graph work even then, preserving the original replay error. Failed
         // chunks remain unacked for reopen; never retry their durable append.
-        let mut result = replay;
         for promotion in promotions {
             if let Err(error) = promotion.apply().await {
-                log::warn!("orphan vector promotion failed: {error}");
-                if result.is_ok() {
-                    result = Err(error);
-                }
+                // WAL/history settlement already succeeded. The durable vector
+                // delta remains unacknowledged for reopen/reconciliation, but
+                // a graph-only failure must not fail the whole drain pass.
+                log::warn!("orphan vector promotion failed; delta remains pending: {error}");
             }
         }
-        result
+        replay
     }
 
     fn request_cancelled() -> DbError {

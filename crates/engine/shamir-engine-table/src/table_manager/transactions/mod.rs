@@ -8,3 +8,4 @@ mod tx_delete;
 mod tx_insert;
 pub mod tx_support;
 mod tx_update;
+mod vector_rows;

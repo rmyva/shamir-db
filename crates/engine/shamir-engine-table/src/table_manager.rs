@@ -498,15 +498,15 @@ pub struct TableManager {
     /// stranded `true` by a prior panicking verify).
     #[cfg(any(test, feature = "test-util"))]
     pub(super) verify_call_count: Arc<std::sync::atomic::AtomicUsize>,
-    /// Test-only per-table pause of a direct write after its row is durable,
-    /// before or after its SSI footprint, before its postings and publication.
-    /// Shared by clones; absent in production.
     #[cfg(any(test, feature = "test-util"))]
     pub(super) direct_write_postings_pause_hook: Arc<
         arc_swap::ArcSwapOption<
             crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook,
         >,
     >,
+    /// One-shot test pause in post-commit vector graph put reconciliation.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) vector_put_pause_hook: Arc<arc_swap::ArcSwapOption<VectorPutPauseHook>>,
     /// Identity-migration marker (design P34-12 (c)): set when THIS open
     /// ran the blocking base identity migration for this table. The
     /// post-replay re-run (`tx/recovery/v2.rs`) consults it: a table that
@@ -521,6 +521,14 @@ pub struct TableManager {
     pub(crate) base_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
     /// See `shared_handle`. Whoever changes a field above empties it.
     shared: OnceLock<Arc<TableManager>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct VectorPutPauseHook {
+    pub reached: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
 }
 
 /// Bundle wiring the non-tx write path to the SSI commit-write log.
@@ -632,6 +640,8 @@ impl Clone for TableManager {
             verify_call_count: Arc::clone(&self.verify_call_count),
             #[cfg(any(test, feature = "test-util"))]
             direct_write_postings_pause_hook: Arc::clone(&self.direct_write_postings_pause_hook),
+            #[cfg(any(test, feature = "test-util"))]
+            vector_put_pause_hook: Arc::clone(&self.vector_put_pause_hook),
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
             index2_built_this_open: Arc::clone(&self.index2_built_this_open),
             base_needs_refresh: Arc::clone(&self.base_needs_refresh),
@@ -812,6 +822,8 @@ impl TableManager {
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-util"))]
             direct_write_postings_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
+            #[cfg(any(test, feature = "test-util"))]
+            vector_put_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),

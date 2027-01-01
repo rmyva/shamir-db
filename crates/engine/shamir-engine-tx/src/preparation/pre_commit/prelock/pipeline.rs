@@ -61,6 +61,10 @@ pub(in crate::tx) async fn pre_commit_prelock(
     repo: &RepoCore,
     cancel: Option<&CancelHandle>,
 ) -> Result<PreLockResult, TxError> {
+    // Reject sidecars before interner merging, lock acquisition or any other
+    // pre-commit work: each vector delta must be backed by its own row write.
+    validate_staged_vector_rows(tx)?;
+
     // F-68 (#895) cluster D diagnostic instrumentation, task #124 — entry
     // timestamp. F-70 (#897, P0) confirmed and fixed a genuine lock-order
     // inversion between this fn's shape (drain-guard-then-lock, see the
@@ -429,6 +433,55 @@ async fn lock_tables_and_rows(
         uwl_guards,
         drain_guards,
     })
+}
+
+/// One pass through each sidecar entry; membership in `write_set` is an O(1)
+/// staged-key probe. Reject before any commit-side mutation or lock acquisition.
+fn validate_staged_vector_rows(tx: &TxContext) -> Result<(), TxError> {
+    for (&table_token, vectors) in &tx.staged_vectors {
+        if vectors.is_empty() {
+            continue;
+        }
+        let Some(staging) = tx.write_set.get(&table_token) else {
+            return Err(TxError::Storage(
+                shamir_storage::error::DbError::Validation(format!(
+                    "staged vector has no staged row (table_token={table_token})"
+                )),
+            ));
+        };
+        for (rid, _) in vectors {
+            if staging.staged_op(rid.as_bytes()).is_none() {
+                return Err(TxError::Storage(
+                    shamir_storage::error::DbError::Validation(format!(
+                        "staged vector has no staged row (table_token={table_token}, rid={rid:?})"
+                    )),
+                ));
+            }
+        }
+    }
+
+    for (&table_token, deletes) in &tx.staged_vector_deletes {
+        if deletes.is_empty() {
+            continue;
+        }
+        let Some(staging) = tx.write_set.get(&table_token) else {
+            return Err(TxError::Storage(
+                shamir_storage::error::DbError::Validation(format!(
+                    "staged vector delete has no staged row (table_token={table_token})"
+                )),
+            ));
+        };
+        for rid in deletes {
+            if staging.staged_op(rid.as_bytes()).is_none() {
+                return Err(TxError::Storage(shamir_storage::error::DbError::Validation(
+                    format!(
+                        "staged vector delete has no staged row (table_token={table_token}, rid={rid:?})"
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses staged writes whose table was dropped, re-created or renamed, and

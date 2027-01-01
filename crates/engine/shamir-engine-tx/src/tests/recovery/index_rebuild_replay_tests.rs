@@ -407,16 +407,21 @@ async fn direct_deltas_skip_unchanged_vectors_but_fence_vectorless_reinserts() {
     let (_repo, table) = vector_table(&store).await;
     let absent = InnerValue::Map(new_map());
     let id = table.insert(&absent).await.unwrap();
-    table
-        .insert_many(std::slice::from_ref(&absent))
-        .await
-        .unwrap();
     assert!(delta_chunks(&table).await.is_empty());
+
+    let mut many = Vec::new();
+    for y in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
+        many.push(vector_row(&table, [1.0, y, 0.0]).await);
+    }
+    table.insert_many(&many).await.unwrap();
+    let batch_chunks = delta_chunks(&table).await;
+    assert_eq!(batch_chunks.len(), many.len());
+    assert_eq!(nearest(&table, [1.0, 0.0, 0.0]).await.len(), many.len());
 
     let first = vector_row(&table, [1.0, 0.0, 0.0]).await;
     assert!(!table.set(id, &first).await.unwrap());
     let written = delta_chunks(&table).await;
-    assert_eq!(written.len(), 1);
+    assert_eq!(written.len(), many.len() + 1);
     let mut edited = first;
     let interner = table.interner().get().await.unwrap();
     if let InnerValue::Map(fields) = &mut edited {
@@ -430,12 +435,16 @@ async fn direct_deltas_skip_unchanged_vectors_but_fence_vectorless_reinserts() {
 
     let moved = vector_row(&table, [0.0, 1.0, 0.0]).await;
     assert!(!table.set(id, &moved).await.unwrap());
-    assert_eq!(delta_chunks(&table).await.len(), 2);
+    assert_eq!(delta_chunks(&table).await.len(), many.len() + 2);
+    let absent = InnerValue::Map(new_map());
+    assert!(!table.set(id, &absent).await.unwrap());
+    let vectorless = delta_chunks(&table).await;
+    assert_eq!(vectorless.len(), many.len() + 3);
     assert!(table.delete(id).await.unwrap());
-    assert_eq!(delta_chunks(&table).await.len(), 3);
+    assert_eq!(delta_chunks(&table).await, vectorless);
     assert!(table.set(id, &absent).await.unwrap());
-    assert_eq!(delta_chunks(&table).await.len(), 4);
-    assert!(nearest(&table, [0.0, 1.0, 0.0]).await.is_empty());
+    assert_eq!(delta_chunks(&table).await, vectorless);
+    assert_eq!(nearest(&table, [0.0, 1.0, 0.0]).await.len(), many.len());
 }
 
 /// Red before: the repair appended to a `Failed` backend, whose chunk counter

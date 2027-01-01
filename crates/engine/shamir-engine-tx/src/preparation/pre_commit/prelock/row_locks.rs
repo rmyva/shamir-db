@@ -9,14 +9,6 @@ use tokio::sync::OwnedMutexGuard;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
 
-fn vector_rows(tx: &TxContext, token: u64) -> impl Iterator<Item = &RecordId> {
-    tx.staged_vectors_for(token)
-        .unwrap_or_default()
-        .iter()
-        .map(|(rid, _)| rid)
-        .chain(tx.staged_vector_deletes_for(token).unwrap_or_default())
-}
-
 /// Lock every staged row of an indexed table, so that no other write of the
 /// row, a commit or a direct one, runs between reading its current value and
 /// writing its index entries.
@@ -44,11 +36,8 @@ pub(super) async fn lock_staged_rows(
         .iter()
         .filter(|(_, staging)| !staging.is_empty())
         .map(|(token, _)| *token)
-        .chain(tx.staged_vectors.keys().copied())
-        .chain(tx.staged_vector_deletes.keys().copied())
         .collect();
     tables.sort_unstable();
-    tables.dedup();
 
     let mut guards = Vec::new();
     for token in tables {
@@ -61,23 +50,11 @@ pub(super) async fn lock_staged_rows(
         {
             continue;
         }
-        // A sidecar may target an existing row even in an implicit commit.
-        if !table.has_any_index()
-            && tx.implicit
-            && !tx.rows_are_guarded()
-            && vector_rows(tx, token).next().is_none()
-        {
+        // A single operation that read no row has only new ones.
+        if !table.has_any_index() && tx.implicit && !tx.rows_are_guarded() {
             continue;
         }
-        let vectors = vector_rows(tx, token).map(|rid| rid.as_bytes().as_slice());
-        let data = tx
-            .write_set
-            .get(&token)
-            .into_iter()
-            .flat_map(|staging| staging.keys())
-            .map(|key| key.as_slice());
-        // One stripe pass sorts and deduplicates even overlapping sources.
-        let rows = data.chain(vectors);
+        let rows = tx.write_set[&token].keys().map(|key| key.as_slice());
         // Borrowed stripes: the caller clones a stripe only when it takes the
         // lock, once for the immediate `try_lock_owned` and once more only
         // when it must wait (`try_lock_owned` consumes the owner even on
@@ -112,7 +89,6 @@ pub(super) fn unreplayed_commit_of_staged_rows(tx: &TxContext, repo: &RepoCore) 
         tx.write_set
             .get(&table)
             .is_some_and(|staging| staging.staged_op(row.as_bytes()).is_some())
-            || vector_rows(tx, table).any(|rid| rid == row)
     })
 }
 

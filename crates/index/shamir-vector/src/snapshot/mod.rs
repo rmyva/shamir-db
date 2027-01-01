@@ -70,6 +70,7 @@ mod tests;
 pub(crate) use codec::chunk_key_for_test;
 pub use codec::dump_snapshot;
 pub use codec::dump_snapshot_with_gen;
+pub(crate) use codec::dump_snapshot_with_gen_and_boundary;
 #[cfg(test)]
 pub(crate) use codec::manifest_key_for_test;
 #[cfg(test)]

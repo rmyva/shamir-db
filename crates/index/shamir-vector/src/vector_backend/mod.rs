@@ -5,7 +5,6 @@
 mod backend;
 mod cutover;
 mod gate;
-pub(crate) use gate::row_order;
 mod maintenance;
 mod slot;
 mod target;

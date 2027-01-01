@@ -6,7 +6,6 @@
 
 use crate::descriptor::IndexDescriptor;
 use crate::write_ops::IndexWriteOp;
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use shamir_storage::error::DbError;
 use shamir_storage::types::Store;
@@ -19,60 +18,32 @@ use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Backend-private proof. Only the issuing backend knows its concrete type.
-pub struct VectorPins(Arc<dyn Any + Send + Sync>);
-
-tokio::task_local! { static ACTIVE_PINS: Arc<dyn Any + Send + Sync>; }
-
-impl VectorPins {
-    pub fn new<T: Any + Send + Sync>(proof: T) -> Self {
-        Self(Arc::new(proof))
-    }
-
-    pub async fn scope<F: std::future::Future>(&self, apply: F) -> F::Output {
-        ACTIVE_PINS.scope(self.0.clone(), apply).await
-    }
-
-    pub fn permits<T: Any>(check: impl FnOnce(&T) -> bool) -> bool {
-        ACTIVE_PINS
-            .try_with(|proof| proof.downcast_ref::<T>().is_some_and(check))
-            .unwrap_or(false)
-    }
+/// P0 index promote order: mint a ticket binding `backend` to chunk `idx`.
+/// A free generic fn so the trait default stays object-safe (no `Self:
+/// Sized` bound that would exclude it from the `dyn` vtable).
+pub fn promote_ticket(
+    backend: Arc<dyn IndexBackend>,
+    idx: u64,
+) -> shamir_tx::VectorPromoteTicket {
+    let ids = backend.vector_delta_ids(idx);
+    shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn {
+        backend,
+        idx: Some(idx),
+        ids,
+    })
 }
 
-/// Pin before append, under row ownership. A chunk number alone cannot mint
-/// a ticket. Cancellation drops the pins along with the append future.
+/// Append a durable delta and bind the resulting chunk to an ordered ticket.
 pub async fn append_ticket(
     backend: Arc<dyn IndexBackend>,
     store: &Arc<dyn Store>,
     vecs: &[(RecordId, Vec<f32>)],
     deleted: &[RecordId],
 ) -> Result<Option<(u64, shamir_tx::VectorPromoteTicket)>, IndexError> {
-    let pins = backend.pin_vector_rows(vecs, deleted);
     let Some(idx) = backend.append_vector_delta(store, vecs, deleted).await? else {
         return Ok(None);
     };
-    let ticket = shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn {
-        backend,
-        idx: Some(idx),
-        pins: ArcSwapOption::from(pins.map(Arc::new)),
-    });
-    Ok(Some((idx, ticket)))
-}
-
-/// A failed delta still has a post-publish graph half. Bind it to the
-/// pre-publish backend and pin its rows, but never wait for or ack a chunk.
-pub fn fallback_ticket(
-    backend: Arc<dyn IndexBackend>,
-    vecs: &[(RecordId, Vec<f32>)],
-    deleted: &[RecordId],
-) -> Option<shamir_tx::VectorPromoteTicket> {
-    let pins = backend.pin_vector_rows(vecs, deleted)?;
-    Some(shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn {
-        backend,
-        idx: None,
-        pins: ArcSwapOption::from(Some(Arc::new(pins))),
-    }))
+    Ok(Some((idx, promote_ticket(backend, idx))))
 }
 
 /// P0 index promote order: type-erased adapter binding a backend to one
@@ -80,11 +51,19 @@ pub fn fallback_ticket(
 struct BackendPromoteTurn {
     backend: Arc<dyn IndexBackend>,
     idx: Option<u64>,
-    pins: ArcSwapOption<VectorPins>,
+    ids: Option<Arc<Vec<RecordId>>>,
 }
 
 #[async_trait]
 impl shamir_tx::VectorPromoteTurn for BackendPromoteTurn {
+    fn backend_id(&self) -> u32 {
+        self.backend.descriptor().id
+    }
+
+    fn delta_idx(&self) -> Option<u64> {
+        self.idx
+    }
+
     fn wait_turn<'a>(&'a self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         match self.idx {
             Some(idx) => Box::pin(self.backend.wait_promote_turn(idx)),
@@ -96,23 +75,24 @@ impl shamir_tx::VectorPromoteTurn for BackendPromoteTurn {
         &'a self,
         vecs: &'a [(RecordId, Vec<f32>)],
         deleted: &'a [RecordId],
-        commit_version: u64,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move {
-            let pins = self.pins.load_full().ok_or("missing vector reservation")?;
-            pins.scope(
-                self.backend
-                    .apply_staged_vector_batch(vecs, deleted, commit_version),
-            )
-            .await
-            .map_err(|e| e.to_string())
+        Box::pin(async {
+            self.backend
+                .promote_graph_batch(vecs, deleted)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
     fn release_turn(&self) {
-        self.pins.store(None);
         if let Some(idx) = self.idx {
             self.backend.release_promote_turn(idx);
+        }
+    }
+
+    fn abandon(&self) {
+        if let (Some(idx), Some(ids)) = (self.idx, &self.ids) {
+            self.backend.abandon_vector_delta(idx, ids);
         }
     }
 }
@@ -351,36 +331,6 @@ pub trait IndexBackend: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Direct-write forms carry their committed row version through graph
-    /// admission; backends without a versioned graph use the existing planner.
-    async fn plan_insert_versioned(
-        &self,
-        rid: RecordId,
-        rec: &(dyn RecordRef + Sync + '_),
-        _version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        self.plan_insert_tx(rid, rec, None).await
-    }
-
-    async fn plan_update_versioned(
-        &self,
-        rid: RecordId,
-        old: &(dyn RecordRef + Sync + '_),
-        new: &(dyn RecordRef + Sync + '_),
-        _version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        self.plan_update_tx(rid, old, new, None).await
-    }
-
-    async fn plan_delete_versioned(
-        &self,
-        rid: RecordId,
-        rec: &(dyn RecordRef + Sync + '_),
-        _version: u64,
-    ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        self.plan_delete(rid, rec).await
-    }
-
     /// tx-aware planning variant of [`plan_insert`].
     ///
     /// Default forwards to `plan_insert` (tx-unaware). Backends that
@@ -472,16 +422,6 @@ pub trait IndexBackend: Send + Sync {
     /// until commit (no ghost).
     async fn apply_staged_vector_deletes(&self, _deleted: &[RecordId]) -> Result<(), IndexError> {
         Ok(())
-    }
-
-    async fn apply_staged_vector_batch(
-        &self,
-        vecs: &[(RecordId, Vec<f32>)],
-        deleted: &[RecordId],
-        _version: u64,
-    ) -> Result<(), IndexError> {
-        self.apply_staged_vector_deletes(deleted).await?;
-        self.apply_staged_vectors(vecs).await
     }
 
     /// Restore in-memory state from persisted artefacts at table open.
@@ -578,16 +518,6 @@ pub trait IndexBackend: Send + Sync {
         Ok(None)
     }
 
-    /// Hold row ordering through graph apply when no durable chunk owns it.
-    /// Acquire before releasing the rows; dropping the guard cancels the pins.
-    fn pin_vector_rows(
-        &self,
-        _vecs: &[(RecordId, Vec<f32>)],
-        _deleted: &[RecordId],
-    ) -> Option<VectorPins> {
-        None
-    }
-
     /// P0 index promote order (stage L3b): wait until delta chunk `idx` is
     /// this backend's promote turn. No-op for backends without a delta log.
     async fn wait_promote_turn(&self, _idx: u64) {}
@@ -608,16 +538,29 @@ pub trait IndexBackend: Send + Sync {
         Ok(())
     }
 
-    /// P0 index promote order: wrap this backend + chunk index into a
-    /// Drop-guard [`shamir_tx::VectorPromoteTicket`]. `append_vector_delta`
-    /// hands one back per successfully reserved chunk index.
-    /// P0 delta-prune (brief 164): acknowledge that delta chunk `idx`'s
-    /// mutations reached the live graph. Advances the backend's contiguous
-    /// applied prefix — the boundary snapshot tasks sample for
-    /// `manifest.delta_applied_upto` and pruning. A chunk that is never
-    /// acknowledged (pending or failed graph promote) stays replayable and
-    /// is never pruned. Default no-op: only backends with a delta log care.
+    /// P0 delta-prune (brief 164): acknowledge delta chunk `idx` only after
+    /// its current row image has reached the live graph. A chunk that is
+    /// never acknowledged remains replayable. Default no-op for other backends.
     fn mark_delta_applied(&self, _idx: u64) {}
+
+    /// Whether a promote ticket represents a durable delta chunk.
+    fn delta_idx(&self) -> Option<u64> {
+        None
+    }
+
+    /// Successfully appended chunks abandoned by their ticket owner; active
+    /// tickets are excluded. These RIDs are reconciled from current rows.
+    fn pending_vector_deltas(&self) -> Vec<(u64, Vec<RecordId>)> {
+        Vec::new()
+    }
+
+    /// Take the row identities associated with an appended chunk for its ticket.
+    fn vector_delta_ids(&self, _idx: u64) -> Option<Arc<Vec<RecordId>>> {
+        None
+    }
+
+    /// Record a dropped, unacknowledged promote ticket for reconciliation.
+    fn abandon_vector_delta(&self, _idx: u64, _ids: &Arc<Vec<RecordId>>) {}
 
     /// The vector this backend holds for `row`; `None` for other backends.
     fn vector_of(&self, _row: &(dyn RecordRef + Sync)) -> Option<Vec<f32>> {

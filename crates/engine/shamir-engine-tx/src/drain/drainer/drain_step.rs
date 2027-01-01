@@ -57,9 +57,7 @@ impl Drainer {
 
     /// cancel-safe: NO — replay, durability and WAL finalization span awaits.
     pub(super) async fn replay_locked(
-        &self,
-        repo: &RepoCore,
-        sync_wal: bool,
+        &self, repo: &RepoCore, sync_wal: bool,
         promotions: &mut Vec<orphan_repair::Promotion>,
     ) -> DbResult<usize> {
         let gate = repo.tx_gate().await?;
@@ -971,8 +969,20 @@ impl Drainer {
             self.drained_total
                 .fetch_add(drained as u64, Ordering::Relaxed);
 
-            // History is durable through the watermark. Only WAL truncation
-            // needs the lower interner-safe ceiling, not overlay GC.
+            // D2 P1e — overlay GC. The durable watermark advanced (each
+            // `mark_durable` above moved it; read the post-pass value once).
+            // Every overlay entry with `version <= durable_watermark` is now
+            // durable in `history`, so its overlay copy is redundant and is
+            // dropped across ALL per-table overlays. This bounds the overlay to
+            // the still-undrained `(durable_watermark, last_committed]` window
+            // instead of letting it grow without limit. Lock-free: each
+            // `gc_overlay_to` is a B+-tree sweep with no `.await` and no shared
+            // mutex (see `MvccStore::gc_overlay_to`).
+            //
+            // CRIT-2 (#436): overlay GC uses `durable_watermark` (read
+            // visibility) — the overlay copy is redundant once the value is in
+            // `history`, which is independent of WAL-segment truncation. Only
+            // F6b below must use the interner-safe ceiling.
             let durable = gate.durable_watermark();
             repo.per_table_mvcc().iter_sync(|_, mvcc| {
                 mvcc.gc_overlay_to(durable);

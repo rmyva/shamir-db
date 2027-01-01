@@ -13,7 +13,6 @@ use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
-use super::orphan_beside_build_tests::{row as other_row, within};
 use super::post_wal_orphan_ordering_tests::{install_hook, panic_post_wal};
 use crate::repo::{BoxRepoFactory, RepoInstance};
 use crate::table::{TableConfig, TableManager};
@@ -22,7 +21,7 @@ async fn open(path: &Path) -> RepoInstance {
     RepoInstance::from_factory(
         "vector_orphan".into(),
         BoxRepoFactory::fjall_raw(path.to_path_buf()),
-        vec![TableConfig::new("a"), TableConfig::new("b")],
+        vec![TableConfig::new("a")],
     )
     .await
     .unwrap()
@@ -57,14 +56,14 @@ async fn chunks(table: &TableManager) -> usize {
 }
 
 #[tokio::test]
-async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen() {
+async fn parked_orphan_repairs_vector_prefix_and_direct_reinsert_survives_reopen() {
     let hook = install_hook("vector_orphan");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data");
     std::fs::create_dir_all(&path).unwrap();
     let repo = open(&path).await;
     let table = repo.get_table("a").await.unwrap();
-    let key = table
+    let field = table
         .interner()
         .get()
         .await
@@ -76,7 +75,7 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
         .create_index_v2(&CreateIndexOp {
             create_index: "vec".into(),
             table: "a".into(),
-            fields: vec![IdPath::new(vec![FieldId::new(key.id()).unwrap()]).unwrap()],
+            fields: vec![IdPath::new(vec![FieldId::new(field.id()).unwrap()]).unwrap()],
             unique: false,
             sorted: false,
             repo: "vector_orphan".into(),
@@ -94,91 +93,68 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
         .await
         .unwrap();
     table.interner().persist().await.unwrap();
-    let row = |x, y| {
+    let row = |x, y, z| {
         let mut map = new_map();
         map.insert(
-            key.clone(),
+            field.clone(),
             InnerValue::List(vec![
                 InnerValue::F64(x),
                 InnerValue::F64(y),
-                InnerValue::F64(0.0),
+                InnerValue::F64(z),
             ]),
         );
         InnerValue::Map(map)
     };
+
     let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let gone = table
-        .insert_tx(&row(1.0, 0.0), Some(&mut tx))
+        .insert_tx(&row(1.0, 0.0, 0.0), Some(&mut tx))
         .await
         .unwrap();
     let kept = table
-        .insert_tx(&row(0.0, 1.0), Some(&mut tx))
+        .insert_tx(&row(0.0, 1.0, 0.0), Some(&mut tx))
         .await
         .unwrap();
-    let version = within("orphan", panic_post_wal(&repo, &hook, tx)).await;
+    let version = panic_post_wal(&repo, &hook, tx).await;
     drop(pin);
     assert_eq!(chunks(&table).await, 0);
-    // Hold a real predecessor turn (an older tombstone for the survivor).
-    // The wait hook fires only on contention, not just on entering replay.
-    let backends = table.index2_registry().all_backends().await;
-    let backend = &backends[0];
-    let vector = backend.as_any().downcast_ref::<VectorBackend>().unwrap();
-    let (idx, predecessor) =
-        shamir_index::append_ticket(backend.clone(), table.info_store(), &[], &[kept])
-            .await
-            .unwrap()
-            .unwrap();
-    let (signal, parked) = tokio::sync::oneshot::channel();
-    vector.arm_promote_turn_wait_hook_for_test(signal);
-    let owned = repo.clone();
-    let drain = tokio::spawn(async move { owned.drainer().drain_step(&owned.core).await });
-    within("orphan turn", parked).await.unwrap();
-    let gate = repo.tx_gate().await.unwrap();
-    assert!(!gate.is_orphaned_post_wal(version));
-    assert!(gate.durable_watermark() >= version);
-    assert_eq!(chunks(&table).await, 2);
-    assert!(within("newer direct delete", table.delete(gone))
-        .await
-        .unwrap());
 
-    let other = repo.get_table("b").await.unwrap();
-    let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
-    other
-        .insert_tx(&other_row(&other, 7).await, Some(&mut tx))
-        .await
-        .unwrap();
-    let next = within("unrelated orphan", panic_post_wal(&repo, &hook, tx)).await;
-    drop(pin);
-    within("unrelated replay", repo.drainer().drain_all(&repo.core))
-        .await
-        .unwrap();
-    assert!(gate.durable_watermark() >= next);
-    assert!(!drain.is_finished());
-    drop(other);
-    drop(gate);
-    assert_eq!(vector.applied_prefix(), idx);
-    predecessor
-        .promote(&[], &[kept], version - 1)
-        .await
-        .unwrap();
-    backend.mark_delta_applied(idx);
-    drop(predecessor);
-    assert_eq!(within("resume orphan", drain).await.unwrap().unwrap(), 1);
-    assert_eq!(vector.applied_prefix(), idx + 3);
-    drop(backends);
-    assert!(table.mvcc_store_ref().unwrap().version_of(gone.as_bytes()) > version);
-    // A late graph-only delete older than the orphan must not erase its survivor.
-    table.index2_registry().all_backends().await[0]
-        .apply_staged_vector_batch(&[], &[kept], version - 1)
-        .await
-        .unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    assert!(gate.is_orphaned_post_wal(version));
+    assert_eq!(repo.drainer().drain_all(&repo.core).await.unwrap(), 1);
+    assert!(!gate.is_orphaned_post_wal(version));
+    assert_eq!(gate.durable_watermark(), version);
+    assert_eq!(chunks(&table).await, 1);
+    assert_eq!(hits(&table).await.len(), 2);
+
+    let backends = table.index2_registry().all_backends().await;
+    let vector = backends[0].as_any().downcast_ref::<VectorBackend>().unwrap();
+    assert_eq!(vector.applied_prefix(), 1);
+    assert!(table.delete(gone).await.unwrap());
+    assert_eq!(vector.applied_prefix(), 2);
+    assert_eq!(chunks(&table).await, 2);
     assert_eq!(hits(&table).await, vec![kept]);
+
+    assert!(table.set(gone, &row(0.0, 0.0, 1.0)).await.unwrap());
+    assert_eq!(vector.applied_prefix(), 3);
     assert_eq!(chunks(&table).await, 3);
+    assert_eq!(hits(&table).await.len(), 2);
+
+    // A late graph-only tombstone older than the orphan cannot erase its survivor.
+    table
+        .put_row_vectors(&backends[0], version - 1, &[], &[kept], None)
+        .await
+        .unwrap();
+    assert_eq!(hits(&table).await.len(), 2);
+    drop(backends);
+    drop(gate);
     drop(table);
     repo.shutdown_clean(Duration::from_secs(30)).await.unwrap();
     repo.stop_journal_writer_for_test().await.unwrap();
     repo.close_for_reopen().await;
+
     let reopened = open(&path).await;
     let table = reopened.get_table("a").await.unwrap();
-    assert_eq!(hits(&table).await, vec![kept]);
+    assert!(table.get(gone).await.is_ok());
+    assert_eq!(hits(&table).await.len(), 2);
 }
