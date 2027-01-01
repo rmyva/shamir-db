@@ -461,20 +461,34 @@ plain operation (a `for_each`, a sub-batch of several, a stored call and a
 schema migration are not) carries `unknownOutcome: true` and is not retryable:
 `[insert, rename table]` refused with `tx_conflict` has already inserted. The
 codes the server gives only before the first operation keep their meaning:
-`unsupported_query_version`, `dictionary_mismatch`, `read_only_replica`,
+`unsupported_query_version`, `read_only_replica`,
 `online_backup_follower_read_only`, `visibility_wait_invalid`,
-`unknown_repo_scope` that names its operation and, in a batch without a schema
-migration, `permission_denied`, `hmac_required` and `hmac_mismatch`;
-`schema_migration_in_progress` only if the batch also has no administrative
-write, which the server can refuse with it in its turn. A transactional batch is
-all or nothing unless it holds administrative writes, which commit outside the
-transaction. The same holds for `txExecute`: its data operations only stage, but
-its administrative writes commit at once, so a refusal of such a batch of
-several operations is unknown.
-`result_too_large`, `cancelled`, `wal_durability` and
-`schema_migration_in_doubt` leave any write unknown.
+`unknown_repo_scope` that names its operation; `dictionary_mismatch` in a batch
+without a stored call, whose own requests can be refused with it after it wrote;
+in a batch without a schema migration `permission_denied`, `hmac_required` and
+`hmac_mismatch`; `unknown_db`, `schema_migration_in_progress` and
+`schema_migration_in_doubt` only if the batch also has no administrative write
+and no stored call, which the server can refuse with them in their turn. A
+transactional batch is all or nothing unless it holds administrative writes, which
+commit outside the transaction and are not undone by a rollback. The same holds
+for `txExecute`: its data operations only stage, but its administrative writes
+commit at once.
 
-The last four carry `unknownOutcome`, `true` for a write that was already sent
+1. `result_too_large`, `cancelled`, `wal_durability`, `wal_requires_reopen` and
+   `internal` leave any write unknown; with a `subscribe` beside the write so do
+   `unknown_table` and `server_busy`, because subscriptions start after the commit.
+   After `timeout` nothing is left of one operation on records or of a transaction.
+2. One administrative operation has several steps and commits on its own. Its
+   refusal proves that nothing was done only with a code from before the first
+   step: a missing right, a name that is taken or not there, another schema version.
+3. `txCommit` refused with `tx_not_found` is unknown, too: an earlier commit whose
+   reply was lost may have ended the transaction.
+
+The whole rule, one for all clients, is in
+[TRANSACTION_OUTCOMES.md](../../../../docs/guide-docs/client-server-protocol-spec/TRANSACTION_OUTCOMES.md#what-a-refusal-leaves-one-rule-for-all-clients).
+
+A refusal of the server carries `unknownOutcome` as `true` or `false`. So do the
+last four, `true` for a write that was already sent
 (for `ShamirServerError` only with `application_error`: the others are refused
 before execution). After a lost connection every later call rejects with
 `ConnectionLostError`, sends nothing and has `unknownOutcome: false`.

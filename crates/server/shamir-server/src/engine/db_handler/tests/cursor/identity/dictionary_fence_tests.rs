@@ -162,9 +162,11 @@ async fn a_stale_write_after_recreation_is_refused_and_writes_nothing() {
     let mut batch = Batch::new();
     batch.insert("row", row_insert("main", &resolver));
     batch.scopes([scope]);
-    assert_fault(
-        execute(&handler, batch.build()).await,
-        WireFaultCode::DictionaryMismatch,
+    let response = execute(&handler, batch.build()).await;
+    assert!(
+        matches!(response, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::DictionaryMismatch && fault.repo == Some(0)),
+        "stale pinned repository should report its scope slot: {response:?}"
     );
     assert_eq!(rows(&handler, "main").await, 0);
 }
@@ -179,10 +181,13 @@ async fn one_stale_scope_refuses_the_whole_batch() {
     let mut batch = Batch::new();
     let first = batch.insert("first", row_insert("other", &other_resolver));
     batch.insert_after("second", row_insert("main", &resolver), &[&first]);
+    // Scope slot 0 is live; slot 1 (main) was replaced.
     batch.scopes([other_scope, scope]);
-    assert_fault(
-        execute(&handler, batch.build()).await,
-        WireFaultCode::DictionaryMismatch,
+    let response = execute(&handler, batch.build()).await;
+    assert!(
+        matches!(response, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::DictionaryMismatch && fault.repo == Some(1)),
+        "second stale declared repository should report slot 1: {response:?}"
     );
     assert_eq!(rows(&handler, "other").await, 0);
     assert_eq!(rows(&handler, "main").await, 0);
@@ -540,9 +545,14 @@ async fn undeclared_reads_body() {
         call,
         subscribe,
     ] {
-        assert_fault(
-            send(&handler, &session, execute_request(&batch)).await,
-            WireFaultCode::DictionaryMismatch,
+        let response = send(&handler, &session, execute_request(&batch)).await;
+        assert!(
+            matches!(
+                response,
+                DbResponse::Error { ref fault }
+                    if fault.code == WireFaultCode::DictionaryMismatch && fault.repo == Some(0)
+            ),
+            "undeclared repo marker should name one-past-end scope slot 0: {response:?}"
         );
         // Declaring the live dictionary gets past the fence.
         batch.scopes([scope.clone()]);

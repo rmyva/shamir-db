@@ -107,7 +107,7 @@ impl FunctionInvoker for ShamirFunctionInvoker {
             .map_err(|failure| BatchError::QueryError {
                 alias: String::new(),
                 message: failure.to_string(),
-                code: failure.code().map(str::to_string),
+                code: function_refusal_code(failure.code()),
             })?;
 
         // Map QueryValue -> QueryResult with `value` field. The conversion
@@ -117,4 +117,19 @@ impl FunctionInvoker for ShamirFunctionInvoker {
         let dval = query_value_to_dval(&qv, &|name: &str| interner.get_ind(name).map(|k| k.id()))?;
         Ok(QueryResult::with_value(QueryResultValue::Call(dval)))
     }
+}
+
+/// A stored function can send a DB request of its own and surface that
+/// request's dictionary fence through the outer call. The wire code alone
+/// cannot distinguish it from the outer batch's pre-execution fence, so map
+/// only this inner code to the generic function refusal. Never inspect error
+/// text: messages are diagnostics and may be caller-derived.
+pub(super) fn function_refusal_code(code: Option<&str>) -> Option<String> {
+    code.map(|code| {
+        if code == "dictionary_mismatch" {
+            "invalid_request".to_owned()
+        } else {
+            code.to_owned()
+        }
+    })
 }

@@ -552,6 +552,7 @@ async fn rust_migration_apply_faults_split_unknown_from_definitive() {
         (WireFaultCode::Internal, true),
         (WireFaultCode::Timeout, true),
         (WireFaultCode::ResultTooLarge, true),
+        (WireFaultCode::Cancelled, true),
         (WireFaultCode::WalDurability, true),
         (WireFaultCode::WalOutcomeUnknown, true),
         (WireFaultCode::WalRequiresReopen, true),

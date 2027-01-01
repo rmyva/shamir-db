@@ -1,5 +1,3 @@
-//! A refusal, the request it answers and what the caller is told.
-
 use shamir_query_types::wire::WireFaultCode as Code;
 
 use crate::tests::replies::support::{named, plan_of};
@@ -46,7 +44,7 @@ pub(super) fn nested(body: &str) -> String {
     format!("{{\"batch\": {body}}}")
 }
 
-/// The refusal `{14: {0: code}}`, or one that names the operation 0 as well.
+/// The refusal `{14: {0: code}}`, or one that names the operation as well.
 pub(super) fn refusal(code: Code, names_operation: bool) -> Vec<u8> {
     if names_operation {
         vec![0x81, 14, 0x82, 0, code as u8, 4, 0x91, 0]

@@ -397,11 +397,13 @@ export class ShamirDbError extends Error {
   readonly retryable: boolean;
   /** Required client recovery action, if this code has one (see {@link faultCodeClientAction}). */
   readonly clientAction: FaultClientAction | undefined;
+  /** Repo slot named by an outer dictionary fence, when the reply marks one. */
+  declare readonly repo?: number | bigint;
   /** Per-field refusals of a refused write; empty for any other error. */
   readonly faults: readonly FieldFault[];
   /**
-   * `true` where the refused request is known to leave writes behind, such as
-   * a batch that applies operation by operation; then `retryable` is `false`.
+   * Of a refused request: `true` where a write of it may be stored, and then
+   * `retryable` is `false`; `false` where none is.
    */
   declare readonly unknownOutcome?: boolean;
   /** What the refused request left on the server; only a named reply tells it (`fromNamedReply`). */
@@ -548,13 +550,17 @@ export class ShamirAbortError extends Error {
   }
 }
 
-/** Fault codes after which a write may or may not be applied (as in the Rust SDK). */
-const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
+/**
+ * Codes that leave a write in doubt although it is one transaction: the server
+ * itself cannot tell, or the reply could not be read. Not here are `timeout` and
+ * `schema_migration_in_doubt`: both come before a commit. What they prove of a
+ * request that is no transaction is told by the request (`refusedRequest`).
+ */
+export const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
   'wal_outcome_unknown',
   'wal_durability',
-  'schema_migration_in_doubt',
+  'wal_requires_reopen',
   'internal',
-  'timeout',
   'schema_migration_postcondition_failed',
   'protocol_violation',
   'decode',
@@ -562,7 +568,8 @@ const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
 
 /**
  * `true` when a write sent with the failed call may have been applied. Such a
- * write must not be repeated before it is reconciled.
+ * write must not be repeated before it is reconciled. A refusal is judged by the
+ * request it answers; only an error without one is judged by its code.
  */
 export function isOutcomeUnknown(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false;

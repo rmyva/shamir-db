@@ -20,6 +20,10 @@ use super::super::wire_dictionary_scan_typegraph::{
 /// Integer constants of a source file, for the lengths of arrays.
 type Constants = BTreeMap<String, String>;
 
+/// Members the handwritten codec of a type leaves out on both ways: they are
+/// of the process and no part of the protocol.
+const LOCAL_MEMBERS: [(&str, &str); 1] = [("IdPath", "1")];
+
 fn dictionary() -> Map<String, Value> {
     let json = snapshot_json().expect("the dictionary parses");
     json["types"].as_object().expect("the types").clone()
@@ -40,7 +44,12 @@ fn wrong_members(types: &Map<String, Value>) -> Vec<String> {
             continue; // compared in full by CHECK 1
         }
         let (entry, _) = scan_definition_at(path, name).expect("the pinned file scans");
-        let entry = entry.unwrap_or_else(|| panic!("{name} is not declared in {path:?}"));
+        let mut entry = entry.unwrap_or_else(|| panic!("{name} is not declared in {path:?}"));
+        for (_, local) in LOCAL_MEMBERS.iter().filter(|(of, _)| of == name) {
+            let count = entry.fields.len();
+            entry.fields.retain(|field| field.name != *local);
+            assert_eq!(entry.fields.len() + 1, count, "{name} has no `{local}`");
+        }
         let of_type = wrong_names(&entry, &types[name], &constants(path));
         wrong.extend(of_type.into_iter().map(|error| format!("{name}: {error}")));
         checked += 1;

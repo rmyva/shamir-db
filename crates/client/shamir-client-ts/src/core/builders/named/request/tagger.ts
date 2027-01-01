@@ -34,6 +34,8 @@ interface Context {
   readonly compares: boolean;
   /** Where in an expression of a written record: `$ref` is valid only as an argument of `$fn`. */
   readonly operand: 'outside' | 'inside' | 'argument';
+  /** The operation member being walked is a schema rule or rule list. */
+  readonly schemaRule: 'none' | 'list' | 'rule';
 }
 
 /** The rule of the dictionary for a name it registers. */
@@ -43,10 +45,24 @@ function isFieldName(name: string): boolean {
   return name.length * 3 <= MAX_FIELD_NAME_BYTES || new TextEncoder().encode(name).length <= MAX_FIELD_NAME_BYTES;
 }
 
+function isSchemaRuleDefault(members: Members, name: string, value: unknown, schemaRule: Context['schemaRule']): boolean {
+  if (schemaRule !== 'rule' || name !== 'default' || !isPlainDocument(value)) return false;
+  return Array.isArray(members['path']) && members['path'].every((part) => typeof part === 'string')
+    && typeof members['type'] === 'string';
+}
+
+function isPlainDocument(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || value instanceof Uint8Array
+    || isMigrationFloat(value) || isExpression(value)) return false;
+  if (Object.prototype.toString.call(value) !== '[object Object]') return false;
+  const prototype = Object.getPrototypeOf(value) as object | null;
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
 export class Tagger {
   private readonly path: Step[] = [];
   private values = 0;
-  private context: Context = { compares: false, operand: 'outside' };
+  private context: Context = { compares: false, operand: 'outside', schemaRule: 'none' };
 
   constructor(private readonly isConfirmed: boolean) {}
 
@@ -177,7 +193,11 @@ export class Tagger {
     const tagged = (): unknown[] =>
       Array.from(items, (item, index) => this.at(index, item, item === undefined ? place : itemPlace(place)));
     // A literal list; the arguments of a call are `expressions`.
-    return place === 'expression' ? this.within({ operand: this.partOf('inside') }, tagged) : tagged();
+    const schemaItems = this.context.schemaRule === 'list';
+    const walk = () => schemaItems
+      ? this.within({ schemaRule: 'rule' }, tagged)
+      : tagged();
+    return place === 'expression' ? this.within({ operand: this.partOf('inside') }, walk) : walk();
   }
 
   private operation(members: Members): Members {
@@ -224,12 +244,24 @@ export class Tagger {
       this.count();
       this.path.push(name);
       this.checkText(name);
+      if (isSchemaRuleDefault(members, name, value, this.context.schemaRule)) {
+        throw this.refusal('literal document defaults are not supported by the TypeScript/Node named form; the wire has no named document form');
+      }
       if (isNamedByCaller && !isFieldName(name)) {
         throw this.refusal(`no field can have this name: 1 to ${MAX_FIELD_NAME_BYTES} bytes, no NUL, not "*"`);
       }
       // Of a record only a field may be missing, not the record.
       if (value === undefined && !isNamedByCaller) throw this.refusal(MISSING);
-      setNamed(out, name, this.tag(value, placeOf(place, members, name)));
+      const schemaRuleMember = place === 'operation'
+        && name === 'rule' && 'add_schema_rule' in members;
+      const schemaListMember = place === 'operation'
+        && name === 'schema' && ('set_table_schema' in members || 'create_table' in members);
+      const tagged = schemaListMember
+        ? this.within({ schemaRule: 'list' }, () => this.tag(value, placeOf(place, members, name)))
+        : schemaRuleMember
+          ? this.within({ schemaRule: 'rule' }, () => this.tag(value, placeOf(place, members, name)))
+          : this.within({ schemaRule: 'none' }, () => this.tag(value, placeOf(place, members, name)));
+      setNamed(out, name, tagged);
       this.path.pop();
     }
     return out;

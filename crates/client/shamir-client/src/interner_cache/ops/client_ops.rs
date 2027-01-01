@@ -187,7 +187,7 @@ impl Client {
     ) -> Result<Fenced<Vec<(String, u64)>>, ClientError> {
         let fm = self.interner_cache().get_or_create(db, repo);
         let Some(fence) = self.dictionary_cache().incarnation_of(db, repo) else {
-            return Err(ClientError::Protocol(format!(
+            return Err(ClientError::not_sent(format!(
                 "interner_touch: no dictionary incarnation known for (db={db}, repo={repo}); dump via op 60 first"
             )));
         };

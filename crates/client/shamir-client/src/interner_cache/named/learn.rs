@@ -27,7 +27,7 @@ pub(super) fn is_full_history(query: &ReadQuery) -> bool {
 pub(super) struct Analysis {
     /// Repositories the batch reads or writes: they need a scope table entry.
     pub(super) row_repos: TFxSet<String>,
-    /// Repositories this batch creates.
+    /// Repositories this batch creates or renames, by their new names.
     pub(super) created: TFxSet<String>,
     pub(super) history: TFxSet<String>,
     pub(super) reads_only: bool,
@@ -68,6 +68,10 @@ fn visit(queries: &TMap<OpSlot, QueryEntry>, analysis: &mut Analysis) {
             BatchOp::CreateRepo(op) => {
                 analysis.reads_only = false;
                 analysis.created.insert(op.create_repo.clone());
+            }
+            BatchOp::RenameRepo(op) => {
+                analysis.reads_only = false;
+                analysis.created.insert(op.to.clone());
             }
             _ => analysis.reads_only = false,
         }
@@ -132,7 +136,7 @@ impl Client {
             }
             self.forget_dictionary(db, repo);
         }
-        Err(ClientError::Protocol(format!(
+        Err(ClientError::not_sent(format!(
             "dictionary of repo '{repo}' (db={db}) kept changing: {moved}"
         )))
     }

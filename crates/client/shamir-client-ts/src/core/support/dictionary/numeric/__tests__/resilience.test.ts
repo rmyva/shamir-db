@@ -5,10 +5,11 @@ import { DictionaryCache, NEVER_ISSUED_FIELD_ID } from '../../dictionary-cache.j
 import { ShamirDbError } from '../../../errors.js';
 import { Query } from '../../../../builders/read/query.js';
 import { filter } from '../../../../builders/read/filter.js';
+import { del, insert, upsert } from '../../../../builders/write/write.js';
 import { NumericSession } from '../session.js';
 import { lowerForWire } from '../executor.js';
 import { ReplyNamer } from '../name-reply.js';
-import { cacheWith, execute, fakeServer, snapshot } from './fixtures.js';
+import { cacheWith, execute, fakeServer, INC, snapshot } from './fixtures.js';
 
 const OK = async () => ({ kind: 'batch', response: { results: {} } }) as Record<string, unknown>;
 const read = execute({ r: Query.from('t').where(filter.eq('age', 1)).build() });
@@ -33,23 +34,112 @@ describe('stale dictionary', () => {
     const incs: number[] = [];
     await new NumericSession(cache, server).send(read, async (r) => {
       incs.push(scopeInc(r, cache));
-      if (incs.length === 1) throw new ShamirDbError('dictionary_mismatch', 'stale');
+      if (incs.length === 1) {
+        throw Object.assign(new ShamirDbError('dictionary_mismatch', 'stale'), { repo: 0 });
+      }
       return OK();
     });
     expect(incs).toEqual([7, 9]);
     expect(server.log).toEqual(['dump main']);
   });
 
-  it('a second refusal is returned, and other errors are never retried', async () => {
-    for (const [code, sends] of [['dictionary_mismatch', 2], ['wal_outcome_unknown', 1], ['invalid_request', 1]] as const) {
+  it('retries marked and legacy non-call dictionary refusals, but not other errors', async () => {
+    for (const repo of [0, 2, undefined]) {
       let sent = 0;
       const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
-      await expect(session.send(read, async () => {
+      await expect(session.send(write, async () => {
+        sent += 1;
+        if (sent === 1) {
+          const error = new ShamirDbError('dictionary_mismatch', 'outer fence');
+          if (repo !== undefined) Object.assign(error, { repo });
+          throw error;
+        }
+        return OK();
+      })).resolves.toEqual(expect.objectContaining({ kind: 'batch' }));
+      expect(sent).toBe(2);
+    }
+    for (const code of ['wal_outcome_unknown', 'invalid_request']) {
+      let sent = 0;
+      const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+      await expect(session.send(write, async () => {
         sent += 1;
         throw new ShamirDbError(code, 'no');
       })).rejects.toThrow(code);
-      expect(sent).toBe(sends);
+      expect(sent).toBe(1);
     }
+  });
+
+  it('judges and resends what was sent, not what the caller made of it since', async () => {
+    const written = () => ({ set: 't', key: { age: 1 }, value: { age: 1 } });
+    const mixed = execute({ c: { call: 'report', repo: 'main' }, w: written() }) as {
+      batch: { queries: Record<string, unknown> };
+    };
+    let sent = 0;
+    await expect(new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(mixed, async () => {
+      sent += 1;
+      // The caller takes the call away while the request is out.
+      delete mixed.batch.queries['c'];
+      throw new ShamirDbError('dictionary_mismatch', 'unmarked');
+    })).rejects.toMatchObject({ code: 'dictionary_mismatch' });
+    expect(sent).toBe(1);
+
+    const value = { age: 1 };
+    const changed = execute({ w: { set: 't', key: { age: 1 }, value } });
+    const seen: unknown[] = [];
+    await new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(changed, async (r) => {
+      seen.push((r as typeof changed & { batch: { queries: { w: { value: { age: number } } } } })
+        .batch.queries.w.value.age);
+      value.age = 2;
+      if (seen.length === 1) {
+        throw Object.assign(new ShamirDbError('dictionary_mismatch', 'outer fence'), { repo: 0 });
+      }
+      return OK();
+    });
+    expect(seen).toEqual([1, 1]);
+  });
+
+  it('a batch with a stored call is not replayed after an inner refusal', async () => {
+    const cache = cacheWith(['age']);
+    const batch = execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() });
+    let sent = 0;
+    await expect(new NumericSession(cache, fakeServer(['age'])).send(batch, async () => {
+      sent += 1;
+      throw new ShamirDbError('invalid_request', 'function inner dictionary refusal');
+    })).rejects.toMatchObject({ code: 'invalid_request', retryable: false });
+    expect(sent).toBe(1);
+    expect(cache.incarnationOf('app', 'main')).toEqual(INC);
+  });
+
+  it('keeps an unmarked dictionary refusal for a stored call from replaying', async () => {
+    const batch = execute({ c: { call: 'report', repo: 'main' } });
+    let sent = 0;
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    await expect(session.send(batch, async () => {
+      sent += 1;
+      throw new ShamirDbError('dictionary_mismatch', 'legacy refusal');
+    })).rejects.toMatchObject({ code: 'dictionary_mismatch' });
+    expect(sent).toBe(1);
+  });
+
+  it('an outer dictionary fence retries once even when the batch has a call', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    server.dump = async (_db, repo) => {
+      server.log.push(`dump ${repo}`);
+      return { ...snapshot(['age'], repo), incarnation: new Uint8Array(16).fill(9) };
+    };
+    let sent = 0;
+    await new NumericSession(cache, server).send(
+      execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() }),
+      async () => {
+        sent += 1;
+        if (sent === 1) {
+          throw Object.assign(new ShamirDbError('dictionary_mismatch', 'outer scope fence'), { repo: 0 });
+        }
+        return OK();
+      },
+    );
+    expect(sent).toBe(2);
   });
 
   it('a cursor refused by the scope fence retries only if the Inc moved', async () => {
@@ -143,6 +233,71 @@ describe('a repository created by the same batch', () => {
   });
 });
 
+describe('a repository that becomes another one in the batch', () => {
+  const renamed = {
+    d: { drop_repo: 'b', cascade: true },
+    r: { rename_repo: 'a', to: 'b' },
+  };
+  const scopes = (req: object, cache: DictionaryCache): unknown =>
+    (lowerForWire(cache, req) as unknown as { batch: { scopes?: unknown } }).batch.scopes;
+
+  it.each<[what: string, queries: Record<string, unknown>]>([
+    ['renamed to its name', renamed],
+    ['dropped and created again', { d: { drop_repo: 'b' }, r: { create_repo: 'b' } }],
+    ['renamed in a nested body', { n: { batch: { id: 1, queries: renamed } } }],
+  ])('declares nothing of the one that is there now: %s', async (_, queries) => {
+    const cache = cacheWith(['age'], 'b');
+    const server = fakeServer(['age']);
+    let declared: unknown = 'not sent';
+    await new NumericSession(cache, server).send(
+      execute({ ...queries, t: { create_table: 'notes', repo: 'b' } }),
+      async (req) => {
+        declared = scopes(req, cache);
+        return OK();
+      },
+    );
+    expect(declared).toBeUndefined();
+    expect(server.log).toEqual([]);
+  });
+
+  it('refuses names of it before anything is sent', async () => {
+    const server = fakeServer(['age']);
+    const write = insert('notes', { age: 1 }, { repo: 'b' });
+    await expect(new NumericSession(cacheWith(['age'], 'b'), server).send(execute({ ...renamed, w: write }), OK))
+      .rejects.toThrow(/"b" becomes another one in this batch/);
+    expect(server.log).toEqual([]);
+  });
+});
+
+describe('a write that names no field', () => {
+  it.each<[what: string, write: object]>([
+    ['an empty record', insert('t', {})],
+    ['a record that is an expression', insert('t', filter.param('row'))],
+    ['an empty key and value', upsert('t', {}, {})],
+    ['a condition without a field', del('t', filter.and([]))],
+  ])('asks for the dictionary all the same: %s', async (_, write) => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const body = { id: 1, queries: { w: write } };
+    let declared: unknown;
+    await new NumericSession(cache, server).send(
+      execute({ n: { batch: body, bind: { row: 1 } } }),
+      async (req) => {
+        declared = (lowerForWire(cache, req) as unknown as { batch: { scopes: unknown[] } }).batch.scopes;
+        return OK();
+      },
+    );
+    expect(server.log).toEqual(['dump main']);
+    expect(declared).toHaveLength(1);
+  });
+
+  it('a read without names asks for nothing', async () => {
+    const server = fakeServer();
+    await new NumericSession(new DictionaryCache(), server).send(execute({ r: Query.from('t').build() }), OK);
+    expect(server.log).toEqual([]);
+  });
+});
+
 describe('a host transport with its own ShamirDbError class', () => {
   // What the Node package throws: the same name and code, another prototype.
   const hostError = (code: string) => Object.assign(new Error(code), { name: 'ShamirDbError', code });
@@ -151,9 +306,21 @@ describe('a host transport with its own ShamirDbError class', () => {
     let sent = 0;
     await new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(read, async () => {
       sent += 1;
+      const error = hostError('dictionary_mismatch');
+      if (sent === 1) Object.assign(error, { repo: 0 });
+      throw error;
+    }).catch(() => {});
+    expect(sent).toBe(2);
+  });
+
+  it('retries a legacy unmarked Node error for a non-call read', async () => {
+    let sent = 0;
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    await expect(session.send(write, async () => {
+      sent += 1;
       if (sent === 1) throw hostError('dictionary_mismatch');
       return OK();
-    });
+    })).resolves.toEqual(expect.objectContaining({ kind: 'batch' }));
     expect(sent).toBe(2);
   });
 
@@ -174,15 +341,15 @@ describe('a host transport with its own ShamirDbError class', () => {
 describe('member names chosen by the server', () => {
   type Transform = (repo: string, raw: unknown) => Promise<Record<string, unknown>>;
 
-  // `service` and `rule` rebuild server objects member by member; a plain
+  // A service payload and a schema rule are rebuilt member by member; a plain
   // assignment of `__proto__` would replace the prototype of the copy.
   it('__proto__ stays an own member of a service payload and of a schema rule', async () => {
     const namer = new ReplyNamer('app', cacheWith(['age']), async () => {}) as unknown as {
       service: Transform;
-      rule: Transform;
     };
-    for (const method of ['service', 'rule'] as const) {
-      const out = await namer[method]('main', JSON.parse('{"__proto__": {"polluted": true}}'));
+    const hostile = (): unknown => JSON.parse('{"__proto__": {"polluted": true}}');
+    const { schema } = await namer.service('main', { schema: [hostile()] });
+    for (const out of [await namer.service('main', hostile()), (schema as Record<string, unknown>[])[0]!]) {
       expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
       expect(Object.keys(out)).toEqual(['__proto__']);
       expect(out['polluted']).toBeUndefined();

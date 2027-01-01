@@ -3676,8 +3676,8 @@ remains.
 
 After an apply was sent, a transport error, a timeout, a mismatched echo and
 every fault that may follow the run return `MigrationError::UnknownOutcome`:
-`internal`, `timeout`, `result_too_large`, `validation` (it also carries limits
-met during the run), `wal_durability`, `wal_outcome_unknown`,
+`internal`, `timeout`, `result_too_large`, `cancelled`, `validation` (it also
+carries limits met during the run), `wal_durability`, `wal_outcome_unknown`,
 `wal_requires_reopen` and a code the client does not know. A local `AttemptDoesNotMatchSet` is
 returned when resolving an attempt that does not match the set. The opaque
 `UnknownApply` token binds the database, target identity and exact id / ordinal /
@@ -4544,7 +4544,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | 7 | Неизвестный исход записи (`outcome_unknown`) или таймаут с неизвестным исходом (`timeout_outcome_unknown` / `head_wall_time`). Повтор небезопасен; `retryable: false`. |
 | 130 | Прерывание. |
 
-При неизвестном исходе записи `outcome_unknown` имеет приоритет над таблицей проводных кодов, кроме `cancelled` (выход 5).
+При неизвестном исходе записи оболочка сообщает `outcome_unknown`, выход 7, и не повторяет запрос. Если она получила серверный ответ-код, для которого SDK может безопасно ограничить значение стабильным `WireFaultCode`, поле `server_code` рядом с `code: outcome_unknown` содержит его метку; неизвестный peer-код не выводится. Сообщение в этом случае говорит, что сервер ответил отказом с возможными частичными эффектами, а не что ответ был потерян. `cancelled` сохраняет собственный код 5.
 
 **Локальные отказы оболочки** (никогда не отправляются на провод):
 
@@ -4588,7 +4588,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 При смене пароля подтверждение запрашивается до входа. После входа из stdin читаются две строки: текущий и новый пароли. Для создания пользователя нужна одна строка с новым паролем. Повтор нужен только при скрытом вводе.
 
-**Повторять ли команду.** Ошибка содержит `retryable` (JSON boolean; stderr — `yes|no`) из SDK `is_retryable`; это не автоматический повтор. Отказы до разбора командной строки содержат только код и сообщение. `connection_failed`, `rate_limited`, `server_busy` дают `true`. Для `transaction_aborted` значение зависит от причины отката. Для `login_refused` значение `true` возможно только при отказе до получения запроса сервера на доказательство пароля; при неизвестном исходе записи значение всегда `false`. Поэтому `server_busy` в ответ на пакет из нескольких операций с записью оболочка показывает как `outcome_unknown` (выход 7): сверьте данные, прежде чем повторять.
+**Повторять ли команду.** Ошибка содержит `retryable` (JSON boolean; stderr — `yes|no`) из SDK `is_retryable`; это не автоматический повтор. Отказы до разбора командной строки содержат только код и сообщение. `connection_failed`, `rate_limited`, `server_busy` дают `true`. Для `transaction_aborted` значение зависит от причины отката. Для `login_refused` значение `true` возможно только при отказе до получения запроса сервера на доказательство пароля; при неизвестном исходе записи значение всегда `false`. Поэтому `server_busy` в ответ на пакет из нескольких операций с записью оболочка показывает как `outcome_unknown` (выход 7): сверьте данные, прежде чем повторять. Так же она показывает отказ одной административной команды, если его код не доказывает, что ни один её шаг не выполнен: например, `invalid_request` на создание индекса.
 
 **Проводной код → код оболочки** (код выхода — по коду оболочки, см. первую таблицу):
 

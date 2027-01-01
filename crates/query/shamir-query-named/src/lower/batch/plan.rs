@@ -1,13 +1,15 @@
 //! What the reply to a request is named by: a port of `request-plan.ts`. A
 //! reply carries slots and field ids only, so the request keeps the names.
 
+use shamir_query_types::batch::refusal::{Deed, Effects};
+
 use super::operation::operation_name;
 use super::Body;
 use crate::json::{Json, Members, Place};
 use crate::lower::engine::unsigned;
 use crate::lower::read::ReadShape;
 use crate::reply::{
-    BodyPlan, CallerId, Deed, Effects, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
+    effects_of_batch, BodyPlan, CallerId, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
 };
 use crate::request::{repository_of, MAIN};
 use crate::tables::{EnumDef, Tables};
@@ -31,7 +33,7 @@ pub(crate) fn request_plan(
             if let (Some(batch), Some(operations)) = (batch, tables.enumeration("BatchOp")) {
                 plan = body(batch, operations, &at.key("batch")?)?;
             }
-            effects = Effects::of_batch(&plan, op == "tx_execute");
+            effects = effects_of_batch(&plan, op == "tx_execute");
             let id = batch.and_then(|batch| batch.get("id"));
             RootPlan::Batch {
                 id: caller_id(id, &at.key("id")?)?,

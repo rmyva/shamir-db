@@ -6,6 +6,7 @@
 use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_connect::common::time::UnixNanos;
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl;
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -151,6 +152,78 @@ async fn a_compatible_rest_grant_negotiates_from_the_grant_not_the_connection() 
     assert_eq!(session.query_version(), 5);
     // The value came from the GRANT's negotiation, not the connection's.
     assert_eq!(client.server_query_version(), 0);
+    server_task.await.expect("server task");
+}
+
+/// Red before (#2838): without a nonce the write itself never left, and the
+/// error said that it may have been applied.
+#[tokio::test]
+async fn a_write_that_got_no_nonce_was_not_sent() {
+    let (s2c_client, mut s2c_server) = duplex(64 * 1024);
+    let (c2s_client, mut c2s_server) = duplex(64 * 1024);
+    let client = Client::for_test_with_pin(
+        s2c_client,
+        c2s_client,
+        LifecycleHooks::default(),
+        TEST_PIN,
+        SERVER_VERSION,
+        None,
+    );
+    let server_task = tokio::spawn(async move {
+        answer_open_session(&mut c2s_server, &mut s2c_server, Some(5), Some(5)).await;
+        let frame_bytes = read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("issue REST nonces request");
+        let frame = TestRequestFrame::from_msgpack(&frame_bytes).expect("proof frame");
+        let payload = wire_encode(&DbResponse::Pong).expect("reply encode");
+        let bytes = ResponseEnvelope::ok(frame.request_id, payload)
+            .to_msgpack()
+            .expect("envelope encode");
+        write_frame(&mut s2c_server, &bytes)
+            .await
+            .expect("write reply");
+        // The next request loses its connection.
+        read_frame(&mut c2s_server, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("issue REST nonces request");
+    });
+    let Err(unnamed) = client.open_rest_session("DB.example").await else {
+        panic!("the authority is not canonical");
+    };
+    let session = client
+        .open_rest_session(AUTHORITY)
+        .await
+        .expect("compatible REST grant must open the session");
+    let mut batch = Batch::new();
+    batch.create_db("d", ddl::create_db("shop"));
+    let write = DbRequest::Execute {
+        query_version: 1,
+        db: "app".to_owned(),
+        batch: batch.try_build().expect("batch"),
+    };
+
+    let mut errors = vec![unnamed];
+    for _ in 0..2 {
+        match session.prepare(&client, &write).await {
+            Ok(_) => panic!("no nonce was issued"),
+            Err(error) => errors.push(error),
+        }
+    }
+
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [
+                ClientError::NotSent(_),
+                ClientError::NotSent(_),
+                ClientError::ConnectionClosed(..)
+            ]
+        ),
+        "{errors:?}"
+    );
+    for error in errors {
+        assert!(!error.is_outcome_unknown(), "{error}");
+    }
     server_task.await.expect("server task");
 }
 

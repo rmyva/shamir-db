@@ -2,6 +2,7 @@ use shamir_query_types::batch::{BatchRequest, BatchResponse, VisibilityState, Vi
 use shamir_query_types::wire::DbRequest;
 
 use super::CommitResult;
+use crate::receipts::Refusal;
 use crate::{Client, ClientError};
 
 impl Client {
@@ -43,6 +44,10 @@ impl Client {
     }
 
     /// Execute an explicit transactional batch without discarding its receipt or rows.
+    ///
+    /// An abort is [`ClientError::TransactionOutcome`]. If the batch also holds an
+    /// administrative operation, which no rollback undoes, it is a
+    /// [`ClientError::Db`] with an unknown outcome.
     pub async fn execute_transactional(
         &self,
         db: &str,
@@ -51,12 +56,14 @@ impl Client {
     ) -> Result<(BatchResponse, CommitResult), ClientError> {
         batch.transactional = true;
         batch.visibility_wait = visibility_wait;
+        let refusal = Refusal::of_batch(&batch);
         let response = self.execute(db, batch).await?;
         let transaction = response
             .transaction
             .clone()
             .ok_or_else(|| ClientError::Protocol("missing transactional receipt".into()))?;
-        let receipt = CommitResult::from_transaction(transaction)?;
+        let receipt = CommitResult::from_transaction(transaction)
+            .map_err(|error| refusal.apply_to_abort(error))?;
         Ok((response, receipt))
     }
 }

@@ -1,195 +1,95 @@
 //! What a failed request means for the application: retry, recovery action,
 //! unknown outcome. The fault table is the one of the TypeScript client
-//! (`core/support/errors.ts`).
+//! (`core/support/errors.ts`); what a refusal leaves is told by the rule all
+//! clients share (`shamir_query_types::batch::refusal`).
 
-use shamir_query_types::admin::schema_migration::SchemaMigrationAdminOp;
-use shamir_query_types::batch::{BatchOp, BatchRequest, TransactionStatus};
-use shamir_query_types::wire::{DbRequest, WireFaultCode};
+use shamir_query_types::batch::refusal::codes::IN_DOUBT;
+use shamir_query_types::batch::refusal::{Body, Effects, Outcome};
+use shamir_query_types::batch::{BatchRequest, TransactionStatus};
+use shamir_query_types::wire::{DbRequest, WireFault, WireFaultCode};
 
+use crate::error::{detailed_fault, render_fault};
 use crate::{ClientError, CloseCause};
 
 /// The context of a login the server closed before it sent the challenge:
 /// nothing derived from the password had left.
 const REFUSED_BEFORE_CHALLENGE: &str = "login refused before the challenge";
 
-/// What a request that got no usable reply can have left on the server.
+/// What a request that failed can have left on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostOutcome {
-    /// Nothing: it changes nothing, or it never left the client.
+    /// Nothing: it changes nothing, it never left the client, or its refusal
+    /// proves it.
     NothingApplied,
     /// It may have been applied.
     Unknown,
 }
 
 impl LostOutcome {
-    /// Of a sent request, by the rule of every SDK: only reads and idempotent
-    /// closes leave nothing, everything unlisted is a write.
+    /// Of a sent request without a reply, by the rule of every SDK: only reads
+    /// and idempotent closes leave nothing, everything unlisted is a write.
     pub fn of(request: &DbRequest) -> Self {
-        match request {
-            DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. } => {
-                Self::of_batch(batch)
-            }
-            DbRequest::Ping
-            | DbRequest::WaitForVisibility { .. }
-            | DbRequest::Status
-            | DbRequest::GetRecord { .. }
-            | DbRequest::ListAuthKeys { .. }
-            | DbRequest::GetDdlOpStatus { .. }
-            | DbRequest::CancelCursor { .. }
-            | DbRequest::TxRollback { .. }
-            | DbRequest::Repl(_)
-            | DbRequest::OpenRestSession { .. }
-            | DbRequest::IssueRestNonces { .. } => Self::NothingApplied,
-            _ => Self::Unknown,
-        }
+        Self::without_reply(&Effects::of(request))
     }
 
     /// [`Self::of`] a request that carries `batch`.
     pub fn of_batch(batch: &BatchRequest) -> Self {
-        if repeatable_batch(batch) {
+        Self::without_reply(&Effects::of_batch(&Body::of(batch), false))
+    }
+
+    fn without_reply(effects: &Effects) -> Self {
+        if effects.is_repeatable() {
             Self::NothingApplied
         } else {
             Self::Unknown
         }
     }
-}
 
-fn repeatable_batch(batch: &BatchRequest) -> bool {
-    batch.queries.values().all(|entry| repeatable_op(&entry.op))
-}
-
-fn repeatable_op(op: &BatchOp) -> bool {
-    match op {
-        BatchOp::Batch(sub) => repeatable_batch(&sub.batch),
-        BatchOp::ForEach(for_each) => repeatable_batch(&for_each.batch),
-        BatchOp::ApplicationSchema(admin) => !matches!(
-            admin,
-            SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
-        ),
-        other => matches!(
-            other,
-            BatchOp::Read(_)
-                | BatchOp::List(_)
-                | BatchOp::AccessTree(_)
-                | BatchOp::DescribeFunction(_)
-                | BatchOp::ExportFunction(_)
-                | BatchOp::CheckFunction(_)
-                | BatchOp::DescribeTable(_)
-                | BatchOp::DescribeRepo(_)
-                | BatchOp::GetTableSchema(_)
-                | BatchOp::GetBufferConfig(_)
-                | BatchOp::ListValidators(_)
-                | BatchOp::ChangesSince(_)
-                | BatchOp::ListActivity(_)
-                | BatchOp::ReadLog(_)
-                | BatchOp::ReadAudit(_)
-                | BatchOp::ServerMetrics(_)
-                | BatchOp::ListShapeStats(_)
-                | BatchOp::BackupStatus(_)
-                | BatchOp::ExportStatus(_)
-                | BatchOp::ListPublications(_)
-                | BatchOp::ListSubscriptions(_)
-                | BatchOp::ReplicationStatus(_)
-                | BatchOp::ListJournalHolds(_)
-                | BatchOp::InternerDump(_)
-                | BatchOp::InternerTouch(_)
-                | BatchOp::CancelRequest(_)
-                | BatchOp::CancelTx(_)
-                | BatchOp::CancelCursorAdmin(_)
-        ),
+    /// Of a refusal by its code alone, before the request is known: whether it
+    /// leaves in doubt even a write that is one transaction.
+    pub(crate) fn of_code(code: Option<WireFaultCode>) -> Self {
+        if code.is_none_or(|code| IN_DOUBT.contains(&code)) {
+            Self::Unknown
+        } else {
+            Self::NothingApplied
+        }
     }
 }
 
-/// Refusal codes the server gives only before any operation of a batch runs.
-const BEFORE_ANY_OP: [WireFaultCode; 5] = [
-    WireFaultCode::UnsupportedQueryVersion,
-    WireFaultCode::DictionaryMismatch,
-    WireFaultCode::ReadOnlyReplica,
-    WireFaultCode::OnlineBackupFollowerReadOnly,
-    WireFaultCode::VisibilityWaitInvalid,
-];
-
-/// The same, unless the batch holds a schema migration, which gives them itself.
-/// `schema_migration_in_progress` is also given in turn to an administrative
-/// write, so it needs a batch without one.
-const BEFORE_ANY_OP_WITHOUT_MIGRATION: [WireFaultCode; 3] = [
-    WireFaultCode::PermissionDenied,
-    WireFaultCode::HmacRequired,
-    WireFaultCode::HmacMismatch,
-];
-
-/// Refusal codes also given after the operations ran.
-const AFTER_OPS: [WireFaultCode; 4] = [
-    WireFaultCode::ResultTooLarge,
-    WireFaultCode::Cancelled,
-    WireFaultCode::WalDurability,
-    WireFaultCode::SchemaMigrationInDoubt,
-];
-
 /// What a database error of a sent request can leave on the server.
-///
-/// A batch that is not transactional commits each operation on its own, yet one
-/// error answers it all.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Refusal {
-    writes: bool,
-    all_or_nothing: bool,
-    migrates: bool,
-    administers: bool,
-}
+pub(crate) struct Refusal(Effects);
 
 impl Refusal {
     pub(crate) fn of(request: &DbRequest) -> Self {
-        // The data operations of a transaction only stage, its commit is a
-        // request of its own; administrative writes commit at once.
-        let (batch, in_tx) = match request {
-            DbRequest::Execute { batch, .. } => (batch, false),
-            DbRequest::TxExecute { batch, .. } if writes_outside_transaction(batch) => {
-                (batch, true)
-            }
-            DbRequest::TxExecute { .. } => return Self::default(),
-            _ => {
-                let writes = LostOutcome::of(request) == LostOutcome::Unknown;
-                return Self {
-                    writes,
-                    all_or_nothing: writes,
-                    ..Self::default()
-                };
-            }
-        };
-        Self {
-            writes: !repeatable_batch(batch),
-            all_or_nothing: if in_tx {
-                single_operation(batch, true)
-            } else {
-                all_or_nothing(batch)
-            },
-            migrates: holds_migration(batch),
-            administers: writes_outside_transaction(batch),
+        Self(Effects::of(request))
+    }
+
+    /// Of a request that carries `batch`.
+    pub(crate) fn of_batch(batch: &BatchRequest) -> Self {
+        Self(Effects::of_batch(&Body::of(batch), false))
+    }
+
+    /// What only opens or repeats something leaves no write behind.
+    fn outcome(
+        self,
+        code: Option<WireFaultCode>,
+        names_operation: bool,
+        outer_scope_fence: bool,
+    ) -> LostOutcome {
+        if self.0.changes()
+            && self
+                .0
+                .refused_with_scope_marker(code, names_operation, outer_scope_fence)
+                == Outcome::Unknown
+        {
+            LostOutcome::Unknown
+        } else {
+            LostOutcome::NothingApplied
         }
     }
 
-    fn may_have_written(self, code: Option<WireFaultCode>, names_an_operation: bool) -> bool {
-        if !self.writes {
-            return false;
-        }
-        let Some(code) = code else {
-            return !self.all_or_nothing;
-        };
-        if AFTER_OPS.contains(&code) {
-            return true;
-        }
-        // Only the static scope check names the operation it refused.
-        !(self.all_or_nothing
-            || BEFORE_ANY_OP.contains(&code)
-            || (code == WireFaultCode::UnknownRepoScope && names_an_operation)
-            || (!self.migrates && BEFORE_ANY_OP_WITHOUT_MIGRATION.contains(&code))
-            || (code == WireFaultCode::SchemaMigrationInProgress
-                && !self.migrates
-                && !self.administers))
-    }
-
-    /// `error`, marked unknown where a write may be behind it.
+    /// `error` with what the request it refused can have left.
     pub(crate) fn apply(self, mut error: ClientError) -> ClientError {
         match &mut error {
             ClientError::Db {
@@ -199,60 +99,55 @@ impl Refusal {
                 ..
             } => {
                 let named = fault.as_ref().is_some_and(|f| f.op_trace.is_some());
-                if self.may_have_written(WireFaultCode::from_label(code), named) {
-                    *outcome = LostOutcome::Unknown;
-                }
+                let outer_scope_fence = fault.as_ref().is_some_and(|f| {
+                    f.code == WireFaultCode::DictionaryMismatch && f.repo.is_some()
+                });
+                *outcome = self.outcome(WireFaultCode::from_label(code), named, outer_scope_fence);
             }
             ClientError::AsOfVisibilityTimeout { outcome, .. } => {
-                let code = Some(WireFaultCode::AsOfVisibilityTimeout);
-                if self.may_have_written(code, false) {
-                    *outcome = LostOutcome::Unknown;
-                }
+                *outcome = self.outcome(Some(WireFaultCode::AsOfVisibilityTimeout), false, false);
             }
             _ => {}
         }
-        error
+        match &error {
+            ClientError::Db { code, .. }
+                if self.0.spends_challenge()
+                    && !error.is_outcome_unknown()
+                    && label_is_retryable(code) =>
+            {
+                ClientError::ProofSpent(Box::new(error))
+            }
+            _ => error,
+        }
     }
-}
 
-/// Whether a refused batch leaves nothing of itself behind.
-fn all_or_nothing(batch: &BatchRequest) -> bool {
-    if batch.transactional {
-        return !writes_outside_transaction(batch);
+    /// `error` of its transaction. A rollback undoes no administrative operation
+    /// of the batch: then it is a refusal with an unknown outcome.
+    pub(crate) fn apply_to_abort(self, error: ClientError) -> ClientError {
+        let info = match error {
+            ClientError::TransactionOutcome(info) if info.status == TransactionStatus::Aborted => {
+                info
+            }
+            other => return other,
+        };
+        let code = info.abort_reason().map(|reason| reason.code());
+        if self.0.aborted(code) != Outcome::Unknown {
+            return ClientError::TransactionOutcome(info);
+        }
+        let fault = info
+            .reason
+            .unwrap_or_else(|| WireFault::code(WireFaultCode::TransactionAborted));
+        let (code, message) = render_fault(&fault);
+        ClientError::Db {
+            code,
+            message: format!(
+                "{message}; the transaction was rolled back, but not the administrative \
+                 operations beside it"
+            ),
+            fault: detailed_fault(Box::new(fault)),
+            outcome: LostOutcome::Unknown,
+        }
     }
-    single_operation(batch, false)
-}
-
-/// Whether `batch` is one operation that applies as a whole. Inside a
-/// transaction a sub-batch's own `transactional` flag adds nothing.
-fn single_operation(batch: &BatchRequest, in_tx: bool) -> bool {
-    let mut ops = batch.queries.values();
-    match (ops.next(), ops.next()) {
-        (Some(entry), None) => match &entry.op {
-            BatchOp::Batch(sub) if in_tx => single_operation(&sub.batch, true),
-            BatchOp::Batch(sub) => all_or_nothing(&sub.batch),
-            BatchOp::ForEach(_) | BatchOp::Call(_) | BatchOp::ApplicationSchema(_) => false,
-            _ => true,
-        },
-        _ => false,
-    }
-}
-
-/// Administrative writes commit on their own, transaction or not.
-fn writes_outside_transaction(batch: &BatchRequest) -> bool {
-    batch.queries.values().any(|entry| match &entry.op {
-        BatchOp::Batch(sub) => writes_outside_transaction(&sub.batch),
-        BatchOp::ForEach(for_each) => writes_outside_transaction(&for_each.batch),
-        op => op.is_admin() && !repeatable_op(op),
-    })
-}
-
-fn holds_migration(batch: &BatchRequest) -> bool {
-    batch.queries.values().any(|entry| match &entry.op {
-        BatchOp::Batch(sub) => holds_migration(&sub.batch),
-        BatchOp::ForEach(for_each) => holds_migration(&for_each.batch),
-        op => matches!(op, BatchOp::ApplicationSchema(_)),
-    })
 }
 
 /// Recovery the application performs after a fault; [`Self::as_str`] is the
@@ -475,8 +370,8 @@ fn label_is_retryable(label: &str) -> bool {
 
 impl ClientError {
     /// `self` as the failure of the sent `request`: a lost reply of a
-    /// repeatable request leaves nothing unknown, and a refusal of a batch that
-    /// applies operation by operation can leave writes behind.
+    /// repeatable request leaves nothing unknown, and a refusal is judged by the
+    /// request it answers.
     pub(crate) fn of_request(mut self, request: &DbRequest) -> Self {
         if LostOutcome::of(request) == LostOutcome::NothingApplied {
             match &mut self {
@@ -525,6 +420,14 @@ impl ClientError {
     /// What the application should do, for the faults that name an action.
     /// No repeating action is named where writes may be behind the refusal.
     pub fn client_action(&self) -> Option<ClientAction> {
+        if let Self::ProofSpent(refusal) = self {
+            return refusal.client_action().filter(|action| {
+                !matches!(
+                    action,
+                    ClientAction::RetryWithBackoff | ClientAction::RefreshOrBackoff
+                )
+            });
+        }
         let code = match self {
             Self::Db { code, .. } | Self::Server { code, .. } => WireFaultCode::from_label(code),
             Self::AsOfBelowHistoryFloor { .. } => Some(WireFaultCode::AsOfBelowHistoryFloor),
@@ -552,20 +455,6 @@ impl ClientError {
     pub fn is_outcome_unknown(&self) -> bool {
         match self {
             Self::TransactionOutcome(info) => info.status == TransactionStatus::Indeterminate,
-            Self::Db { code, outcome, .. } => {
-                *outcome == LostOutcome::Unknown
-                    || matches!(
-                        WireFaultCode::from_label(code),
-                        None | Some(
-                            WireFaultCode::WalOutcomeUnknown
-                                | WireFaultCode::WalDurability
-                                | WireFaultCode::Internal
-                                | WireFaultCode::Timeout
-                                | WireFaultCode::SchemaMigrationInDoubt
-                                | WireFaultCode::SchemaMigrationPostconditionFailed
-                        )
-                    )
-            }
             // Only these envelope codes are sent before the dispatch; a code this
             // client does not know may follow it.
             Self::Server { code, outcome } => {
@@ -588,6 +477,10 @@ impl ClientError {
             | Self::InvalidPassword(_)
             | Self::ConnectionClosed(CloseCause::PasswordChanged, _)
             | Self::RestNotSent { .. }
+            | Self::NotSent(_)
+            | Self::NamedSubscriptionUnavailable { .. }
+            | Self::RefreshFailed(_)
+            | Self::ProofSpent(_)
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }
@@ -597,8 +490,10 @@ impl ClientError {
             | Self::VisibilityFutureVersion { .. }
             | Self::VisibilityWaitInvalid { .. }
             | Self::WriteCommittedVisibilityPending { .. } => false,
+            Self::BeforeSending(_) => false,
             Self::ConnectionClosed(_, outcome)
             | Self::RequestTimeout(_, outcome)
+            | Self::Db { outcome, .. }
             | Self::AsOfVisibilityTimeout { outcome, .. }
             | Self::RestStatus { outcome, .. }
             | Self::RestOutcomeUnknown { outcome, .. } => *outcome == LostOutcome::Unknown,
