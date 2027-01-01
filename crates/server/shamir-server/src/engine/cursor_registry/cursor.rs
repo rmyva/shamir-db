@@ -210,6 +210,9 @@ pub struct CursorState {
     /// `Pagination::LimitOffset { offset, limit }` against the pinned
     /// snapshot's stable (but engine-internal, insertion-order) full scan.
     pub offset: u64,
+    /// How many rows the whole query has, if it asked for the count. Taken from
+    /// the first page: a later page may count only the rows behind its bookmark.
+    pub total_count: Option<u64>,
     /// Whether the cursor has already reported `has_more == false`.  Once
     /// set, a further `FetchNext` returns `CursorNotFound`/closes the
     /// cursor rather than re-running an exhausted scan.
@@ -375,6 +378,7 @@ impl Cursor {
                 seek_key: None,
                 tie_skip: 0,
                 offset: 0,
+                total_count: None,
                 exhausted: false,
                 after_id: None,
             }),

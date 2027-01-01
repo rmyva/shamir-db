@@ -26,6 +26,19 @@ pub(crate) fn dictionary_mismatch(repo: &str) -> BatchError {
     )
 }
 
+/// A declared dictionary fence with its scope slot as the positive marker.
+fn marked_dictionary_mismatch(repo: &str, scope_slot: u64) -> BatchError {
+    let mut fault = shamir_query_types::wire::WireFault::code(
+        shamir_query_types::wire::WireFaultCode::DictionaryMismatch,
+    );
+    fault.repo = Some(scope_slot);
+    BatchError::Rejected {
+        alias: String::new(),
+        message: format!("scope incarnation does not match the live dictionary of repo '{repo}'"),
+        fault: Box::new(fault),
+    }
+}
+
 /// Whether `incarnation` names the live dictionary of `repo`. Memory only.
 pub(crate) fn dictionary_is(repo: &RepoInstance, incarnation: &[u8]) -> bool {
     repo.write_domain()
@@ -47,7 +60,10 @@ pub(crate) async fn preflight(
         return Some(error_response(&error));
     }
     let repo = undeclared_repo(db, db_name, actor, batch).await?;
-    Some(error_response(&dictionary_mismatch(&repo)))
+    Some(error_response(&marked_dictionary_mismatch(
+        &repo,
+        batch.scopes.len() as u64,
+    )))
 }
 
 /// The first repository the batch reads, writes or subscribes to without
@@ -132,11 +148,15 @@ pub(crate) fn stale_tx_scope(
     bound: Option<&RepoInstance>,
 ) -> Option<(DbResponse, bool)> {
     let live = |repo: &str| db.get_db(db_name).and_then(|db| db.get_repo(repo));
-    let stale = scopes.iter().find(|scope| {
+    let stale = scopes.iter().enumerate().find(|(_, scope)| {
         !live(&scope.repo).is_some_and(|repo| dictionary_is(&repo, &scope.incarnation))
     })?;
+    let (scope_slot, stale) = stale;
     let gone = bound.is_some_and(|bound| {
         !live(repo_name).is_some_and(|repo| Arc::ptr_eq(repo.write_domain(), bound.write_domain()))
     });
-    Some((error_response(&dictionary_mismatch(&stale.repo)), gone))
+    Some((
+        error_response(&marked_dictionary_mismatch(&stale.repo, scope_slot as u64)),
+        gone,
+    ))
 }

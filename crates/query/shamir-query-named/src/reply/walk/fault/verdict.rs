@@ -3,13 +3,14 @@
 //! and a transactional batch that was rolled back with an empty batch: only the
 //! status of the transaction tells it.
 
+use shamir_query_types::batch::refusal::Effects;
 use shamir_query_types::wire::WireFaultCode;
 
 use super::read::Fault;
 use super::transaction::not_committed;
 use crate::json::Place;
 use crate::reply::bytes::{member, Reader};
-use crate::reply::plan::Effects;
+use crate::reply::plan::is_retryable;
 use crate::reply::walk::root::Walk;
 use crate::reply::Outcome;
 use crate::NamedError;
@@ -43,15 +44,16 @@ impl Verdict<'_> {
 }
 
 impl Refusal {
-    pub(super) fn of(fault: Fault, effects: &Effects) -> Self {
+    pub(super) fn of(fault: Fault, effects: &Effects, outer_scope_fence: bool) -> Self {
         let code = fault.known();
-        let outcome = effects.refused(code, fault.op_trace.is_some());
+        let outcome =
+            effects.refused_with_scope_marker(code, fault.op_trace.is_some(), outer_scope_fence);
         Self::with_outcome(fault, outcome, effects)
     }
 
     pub(super) fn with_outcome(fault: Fault, outcome: Outcome, effects: &Effects) -> Self {
         Self {
-            retryable: effects.is_retryable(fault.known(), outcome),
+            retryable: is_retryable(effects, fault.known(), outcome),
             fault,
             outcome,
         }
@@ -69,7 +71,10 @@ impl Walk<'_> {
         let effects = self.plan.effects();
         let transaction = match kind {
             "error" => {
-                let refusal = Refusal::of(Fault::read(&mut payload, at)?, effects);
+                let fault = Fault::read(&mut payload, at)?;
+                let outer_scope_fence = fault.known() == Some(WireFaultCode::DictionaryMismatch)
+                    && fault.repo.is_some();
+                let refusal = Refusal::of(fault, effects, outer_scope_fence);
                 return Ok(Verdict {
                     outcome: refusal.outcome,
                     error: Some((refusal, None)),
@@ -81,7 +86,11 @@ impl Walk<'_> {
                 return Ok(Verdict {
                     outcome: match fault {
                         Some(mut fault) => {
-                            Refusal::of(Fault::read(&mut fault, at)?, effects).outcome
+                            let fault = Fault::read(&mut fault, at)?;
+                            let outer_scope_fence = fault.known()
+                                == Some(WireFaultCode::DictionaryMismatch)
+                                && fault.repo.is_some();
+                            Refusal::of(fault, effects, outer_scope_fence).outcome
                         }
                         None => effects.without_reply(),
                     },

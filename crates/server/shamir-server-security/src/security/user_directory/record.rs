@@ -106,11 +106,10 @@ pub(crate) struct PersistedUser {
     #[serde(default)]
     pub(crate) superuser: bool,
     /// Authoritative replication-API capability flag (task #621, mirrors
-    /// `superuser` above). Unlike `superuser`, `"replicator"` was NEVER a
-    /// valid persisted role string before this task, so there is no
-    /// migration to run — `#[serde(default)]` covers every pre-#621 blob
-    /// (they deserialize with `replicator == false`), and the string is
-    /// simply reserved from this point on (see `update_roles`). No
+    /// `superuser` above). A role string `"replicator"` gave the access before
+    /// this flag; it is reserved now, and opening the directory drops it
+    /// without setting the flag (`#[serde(default)]`: an older blob has
+    /// `replicator == false`). No
     /// last-remaining guard and no counter: zero replicators is a normal
     /// state, unlike zero superusers.
     #[serde(default)]
@@ -281,7 +280,7 @@ pub struct UserDirectoryState {
     /// the value).
     pub superuser: bool,
     /// Authoritative replication-API capability flag (task #621, mirrors
-    /// `superuser` above — no migration needed, see `PersistedUser::replicator`).
+    /// `superuser` above, see `PersistedUser::replicator`).
     pub replicator: bool,
     /// Database scope for owner-delegation (task #559). `None` for global
     /// users. Read by the `PrincipalResolver` impl so

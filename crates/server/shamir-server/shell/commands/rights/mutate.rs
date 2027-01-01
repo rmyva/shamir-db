@@ -19,6 +19,7 @@
 use serde_json::{json, Value};
 use shamir_query_types::admin::ResourceRef;
 use shamir_query_types::read::QueryResult;
+use shamir_server::bootstrap::account_name;
 use shamir_types::types::value::QueryValue;
 
 use super::super::super::output::{self, ShellError};
@@ -170,9 +171,9 @@ fn valid_principal(text: &str) -> bool {
         && !text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
 }
 
-/// Resolve one exact principal NAME to its numeric `principal64` id from the
-/// `user list` result. An unknown name is `UnknownPrincipal`; a malformed
-/// result is the typed `Server` refusal.
+/// Resolve one principal NAME, exact or else in the form a login uses, to its
+/// numeric `principal64` id from the `user list` result. An unknown name is
+/// `UnknownPrincipal`; a malformed result is the typed `Server` refusal.
 fn user_id(result: &QueryResult, name: &str) -> Result<u64, ShellError> {
     let value = single_direct_value(result)?;
     let QueryValue::Map(fields) = &value else {
@@ -184,16 +185,14 @@ fn user_id(result: &QueryResult, name: &str) -> Result<u64, ShellError> {
     let QueryValue::List(entries) = fields.get("users").ok_or(ShellError::Server)? else {
         return Err(ShellError::Server);
     };
-    for entry in entries {
-        if raw_name(entry) != Some(name) {
-            continue;
-        }
-        return match field(entry, "principal64")? {
-            QueryValue::Int(id) if *id >= 0 => u64::try_from(*id).map_err(|_| ShellError::Server),
-            _ => Err(ShellError::Server),
-        };
+    let named = |name: &str| entries.iter().find(|entry| raw_name(entry) == Some(name));
+    let entry = named(name)
+        .or_else(|| named(&account_name(name).ok()?))
+        .ok_or(ShellError::UnknownPrincipal)?;
+    match field(entry, "principal64")? {
+        QueryValue::Int(id) if *id >= 0 => u64::try_from(*id).map_err(|_| ShellError::Server),
+        _ => Err(ShellError::Server),
     }
-    Err(ShellError::UnknownPrincipal)
 }
 
 /// Resolve one exact group NAME to its numeric id from `principals.groups`

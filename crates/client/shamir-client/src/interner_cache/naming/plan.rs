@@ -91,7 +91,7 @@ impl SlotPlan {
         let mut matching = declared.iter().filter(|(built, _)| built == query);
         let names = matching.next().map(|(_, names)| names.as_slice());
         if matching.any(|(_, other)| Some(other.as_slice()) != names) {
-            return Err(ClientError::Protocol(format!(
+            return Err(ClientError::not_sent(format!(
                 "two reads of table '{}' are the same query with different output labels; make the queries differ or use the same labels",
                 query.from.table
             )));

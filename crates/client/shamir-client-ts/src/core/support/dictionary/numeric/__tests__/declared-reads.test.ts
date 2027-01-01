@@ -47,7 +47,9 @@ async function refusedOnce(cache: DictionaryCache, server: ReturnType<typeof fak
   const sent: [string, number][][] = [];
   await new NumericSession(cache, server).send(all, async (r) => {
     sent.push(scopesOf(r, cache));
-    if (sent.length === 1) throw new ShamirDbError('dictionary_mismatch', 'refused');
+    if (sent.length === 1) {
+      throw Object.assign(new ShamirDbError('dictionary_mismatch', 'refused'), { repo: 0 });
+    }
     return reply();
   });
   return sent;
@@ -71,7 +73,7 @@ describe('a read declares its dictionary', () => {
     let sent = 0;
     await expect(new NumericSession(cacheWith(['a']), fakeServer(['a'])).send(own, async () => {
       sent += 1;
-      throw new ShamirDbError('dictionary_mismatch', 'refused');
+      throw Object.assign(new ShamirDbError('dictionary_mismatch', 'refused'), { repo: 0 });
     })).rejects.toThrow('dictionary_mismatch');
     expect(sent).toBe(1);
   });
@@ -158,8 +160,27 @@ describe('a transaction aborted for its dictionary', () => {
     const sent: [string, number][][] = [];
     await new NumericSession(cache, serverAt(9, ['a'])).send(all, async (r) => {
       sent.push(scopesOf(r, cache));
-      const transaction = { status: 'aborted', reason: 'dictionary_mismatch' };
-      return { kind: 'batch', response: { results: {}, ...(sent.length === 1 ? { transaction } : {}) } };
+      if (sent.length === 1) {
+        return { kind: 'batch', response: { results: {}, transaction: {
+          status: 'aborted', reason: { code: 'dictionary_mismatch', repo: 0 },
+        } } };
+      }
+      return reply();
+    });
+    expect(sent).toEqual([[['main', 7]], [['main', 9]]]);
+  });
+
+  it('retries an unmarked dictionary abort for a non-call read', async () => {
+    const cache = cacheWith(['a']);
+    const sent: [string, number][][] = [];
+    await new NumericSession(cache, serverAt(9, ['a'])).send(all, async (r) => {
+      sent.push(scopesOf(r, cache));
+      if (sent.length === 1) {
+        return { kind: 'batch', response: { results: {}, transaction: {
+          status: 'aborted', reason: 'dictionary_mismatch',
+        } } };
+      }
+      return reply();
     });
     expect(sent).toEqual([[['main', 7]], [['main', 9]]]);
   });

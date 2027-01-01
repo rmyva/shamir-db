@@ -255,10 +255,10 @@ async fn binding_set_profile_and_same_name_guards() {
         .unwrap_err();
     assert_eq!(err.code(), Some("already_exists"), "{err}");
 }
-/// Evidence row 5 (profile-replacement arm): recreating the REFERENCED
-/// profile with a different destination set is refused with
-/// `binding_destination_mismatch`; recreating it with the SAME destination
-/// set succeeds; the new destination set never becomes quarantined.
+/// Evidence row 5 (profile-replacement arm): creating the REFERENCED profile
+/// again with other streams is refused with `already_exists`; creating it
+/// again with the SAME streams succeeds and changes nothing; the proposed
+/// destination set never becomes quarantined.
 #[tokio::test]
 async fn binding_profile_replacement_to_different_destinations_refused_while_referenced() {
     let shamir = setup().await;
@@ -266,7 +266,7 @@ async fn binding_profile_replacement_to_different_destinations_refused_while_ref
     quarantine(&shamir, "sub", "prof", "main").await;
     assert!(read_users(&shamir, "testdb", "main").await.is_err());
 
-    // Upsert with a DIFFERENT destination set → typed refusal.
+    // The name is taken and the destination set is another one → refusal.
     let mut b = Batch::new();
     b.id(3);
     b.op(
@@ -281,7 +281,7 @@ async fn binding_profile_replacement_to_different_destinations_refused_while_ref
         .execute("testdb", &b.try_build().unwrap())
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Some("binding_destination_mismatch"), "{err}");
+    assert_eq!(err.code(), Some("already_exists"), "{err}");
     // The bound destination is untouched, and `side` never became special.
     let row = subscription_row(&shamir, "sub").await;
     let destinations = row
@@ -294,8 +294,7 @@ async fn binding_profile_replacement_to_different_destinations_refused_while_ref
     );
     assert!(read_users(&shamir, "testdb", "side").await.is_ok());
 
-    // Upsert with the SAME destination set → allowed (destination-preserving
-    // profile change is the one permitted mutation), and the gate holds.
+    // The SAME streams → a success that changes nothing; the gate holds.
     let mut b = Batch::new();
     b.id(4);
     b.op(

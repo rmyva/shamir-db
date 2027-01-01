@@ -32,6 +32,8 @@ pub(crate) mod shell_tests;
 mod superuser_recovery_e2e;
 #[path = "identity/user_admin_port_wire.rs"]
 mod user_admin_port_wire;
+#[path = "identity/user_names_wire.rs"]
+mod user_names_wire;
 
 /// The REAL production shell package, included in-tree so the scripted
 /// terminal-restore tests (`shell_tests::output`) drive the actual

@@ -67,6 +67,16 @@ impl Client {
     /// session key. The server refuses to revoke the last superuser and ends
     /// the target's sessions.
     pub async fn set_superuser(&self, user: &str, on: bool) -> Result<(), ClientError> {
+        self.set_superuser_stored_name(user, on).await.map(drop)
+    }
+
+    /// Like [`Self::set_superuser`], returning the exact stored account name
+    /// reported by the server after its exact-first/normalized lookup.
+    pub async fn set_superuser_stored_name(
+        &self,
+        user: &str,
+        on: bool,
+    ) -> Result<String, ClientError> {
         let mut req = DbRequest::SetSuperuser {
             user: user.to_string(),
             on,
@@ -77,7 +87,7 @@ impl Client {
             *hmac = Some(tag);
         }
         match self.roundtrip(&req).await? {
-            DbResponse::SuperuserSet { .. } => Ok(()),
+            DbResponse::SuperuserSet { user, .. } => Ok(user),
             other => Err(ClientError::Protocol(format!(
                 "expected SuperuserSet, got {other:?}"
             ))),
@@ -95,6 +105,16 @@ impl Client {
     /// checked before the HMAC gate). The confirmation tag is computed from
     /// `self.internal_identity` — callers don't need to know about the HMAC plumbing.
     pub async fn set_replicator(&self, user: &str, on: bool) -> Result<(), ClientError> {
+        self.set_replicator_stored_name(user, on).await.map(drop)
+    }
+
+    /// Like [`Self::set_replicator`], returning the exact stored account name
+    /// reported by the server after its exact-first/normalized lookup.
+    pub async fn set_replicator_stored_name(
+        &self,
+        user: &str,
+        on: bool,
+    ) -> Result<String, ClientError> {
         let mut req = DbRequest::SetReplicator {
             user: user.to_string(),
             on,
@@ -105,7 +125,7 @@ impl Client {
             *hmac = Some(tag);
         }
         match self.roundtrip(&req).await? {
-            DbResponse::ReplicatorSet { .. } => Ok(()),
+            DbResponse::ReplicatorSet { user, .. } => Ok(user),
             other => Err(ClientError::Protocol(format!(
                 "expected ReplicatorSet, got {other:?}"
             ))),
@@ -320,7 +340,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeysListed { keys } => Ok(keys),
+            DbResponse::AuthKeysListed { keys, .. } => Ok(keys),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeysListed, got {other:?}"
             ))),
@@ -349,6 +369,7 @@ impl Client {
                 challenge_id,
                 nonce,
                 expires_at_ns,
+                ..
             } => Ok(KeyEnrollmentChallenge {
                 challenge_id,
                 nonce,
@@ -382,9 +403,8 @@ impl Client {
                 )
             })?,
         };
-        let nonce = <&[u8; 32]>::try_from(challenge.nonce.as_slice()).map_err(|_| {
-            ClientError::Protocol("enrollment challenge nonce must be 32 bytes".into())
-        })?;
+        let nonce = <&[u8; 32]>::try_from(challenge.nonce.as_slice())
+            .map_err(|_| ClientError::not_sent("enrollment challenge nonce must be 32 bytes"))?;
         Ok(build_auth_key_enrollment_transcript(
             &self.pinned_hash,
             &account,
@@ -413,7 +433,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeyAdded { key } => Ok(key),
+            DbResponse::AuthKeyAdded { key, .. } => Ok(key),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeyAdded, got {other:?}"
             ))),
@@ -431,7 +451,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeyRevoked { kid } => Ok(kid),
+            DbResponse::AuthKeyRevoked { kid, .. } => Ok(kid),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeyRevoked, got {other:?}"
             ))),

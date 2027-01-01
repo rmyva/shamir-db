@@ -4,29 +4,26 @@
 //! survive a `ShamirDb` restart when the system store is durable, and that
 //! explicit `engine: "in_memory"` remains ephemeral even in a durable home.
 
+use crate::engine::repo::{repo_types::BoxRepoFactory, RepoConfig};
+use crate::shamir_db::ShamirDb;
 use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
-#[cfg(feature = "fjall")]
 use shamir_query_builder::ddl;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::doc;
 #[cfg(feature = "fjall")]
 use shamir_query_builder::write;
-#[cfg(feature = "fjall")]
 use shamir_query_builder::Query;
-#[cfg(feature = "fjall")]
 use shamir_query_types::read::OpSlot;
 #[cfg(feature = "fjall")]
 use shamir_storage::durable_dir::synced_under;
+use shamir_storage::types::Repo;
 
-#[cfg(feature = "fjall")]
 #[cfg(feature = "fjall")]
 use crate::shamir_db::dict_scope::field_scope;
 
 #[cfg(feature = "fjall")]
 use crate::shamir_db::SystemStoreConfig;
-#[cfg(feature = "fjall")]
-use crate::ShamirDb;
 
 /// Reopens once the dropped instance has released its stores.
 #[cfg(feature = "fjall")]
@@ -309,4 +306,112 @@ async fn new_repository_directories_are_synced_and_existing_ones_are_not() {
             "{dir:?} is not synced at reopen: {again:?}"
         );
     }
+}
+
+async fn assert_first_read_is_warm(
+    db: &ShamirDb,
+    db_name: &str,
+    repo_name: &str,
+    table_name: &str,
+) {
+    let repo = db.get_db(db_name).unwrap().get_repo(repo_name).unwrap();
+    let stores = repo.table_stores(table_name);
+    assert_eq!(stores.len(), 3);
+    let backing = repo.seed_backing_repo();
+    let mut existing = backing.stores_list().await.unwrap();
+    existing.sort();
+    for store in stores {
+        assert!(
+            existing.contains(&store),
+            "DDL left '{store}' unopened before its first read"
+        );
+    }
+
+    let before_read = repo.table_release_probes(table_name);
+    assert_eq!(before_read.len(), 2, "DDL must publish the table manager");
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.query(
+        "read",
+        Query::with_repo(repo_name, table_name).unwrap_build(),
+    );
+    let request = batch.try_build().unwrap();
+    let response = db.execute(db_name, &request).await.unwrap();
+    assert!(response.results[&OpSlot(0)].records.is_empty());
+
+    let after_read = repo.table_release_probes(table_name);
+    assert_eq!(after_read.len(), before_read.len());
+    assert!(before_read
+        .iter()
+        .zip(&after_read)
+        .all(|(before, after)| before.ptr_eq(after)));
+    let mut existing_after = backing.stores_list().await.unwrap();
+    existing_after.sort();
+    assert_eq!(
+        existing, existing_after,
+        "the first read must open no stores"
+    );
+}
+
+#[tokio::test]
+async fn create_table_opens_stores_before_reply_and_first_read_is_warm() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("ddl_open").await.unwrap();
+    shamir
+        .add_repo(
+            "ddl_open",
+            RepoConfig::new("main", BoxRepoFactory::in_memory()),
+        )
+        .await
+        .unwrap();
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op("create", ddl::create_table("items").repo("main").build());
+    let request = batch.try_build().unwrap();
+    let response = shamir.execute("ddl_open", &request).await.unwrap();
+    assert_eq!(response.results[&OpSlot(0)].records.len(), 1);
+
+    assert_first_read_is_warm(&shamir, "ddl_open", "main", "items").await;
+}
+
+#[tokio::test]
+async fn create_repo_with_tables_opens_stores_before_reply_and_first_read_is_warm() {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("repo_open").await.unwrap();
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.create_repo("create", ddl::create_repo("main").tables(["items"]));
+    let request = batch.try_build().unwrap();
+    let response = shamir.execute("repo_open", &request).await.unwrap();
+    assert_eq!(response.results[&OpSlot(0)].records.len(), 1);
+
+    assert_first_read_is_warm(&shamir, "repo_open", "main", "items").await;
+}
+
+#[cfg(feature = "fjall")]
+#[tokio::test]
+async fn create_table_on_persistent_repo_opens_stores_before_first_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let shamir = ShamirDb::init(SystemStoreConfig::Fjall(dir.path().join("system")))
+        .await
+        .unwrap();
+    shamir.create_db("persistent").await.unwrap();
+    let repo_path = dir.path().join("repo");
+    shamir
+        .add_repo(
+            "persistent",
+            RepoConfig::new("main", BoxRepoFactory::fjall(repo_path)),
+        )
+        .await
+        .unwrap();
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op("create", ddl::create_table("items").repo("main").build());
+    let request = batch.try_build().unwrap();
+    shamir.execute("persistent", &request).await.unwrap();
+
+    assert_first_read_is_warm(&shamir, "persistent", "main", "items").await;
 }

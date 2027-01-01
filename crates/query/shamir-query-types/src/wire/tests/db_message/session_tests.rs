@@ -28,7 +28,10 @@ fn session_end_variants_roundtrip_numeric() {
         assert_eq!(format!("{decoded:?}"), format!("{request:?}"));
     }
 
-    let response = DbResponse::SessionsEnded(SessionsEnded { count: 3 });
+    let response = DbResponse::SessionsEnded(SessionsEnded {
+        count: 3,
+        user: None,
+    });
     let bytes = wire_encode(&response).expect("numeric encode");
     assert_eq!(&bytes[..2], &[0x81, 32]);
     let decoded = wire_decode::<DbResponse>(&bytes).expect("numeric decode");

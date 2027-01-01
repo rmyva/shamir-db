@@ -14,7 +14,7 @@ where
     F: Future<Output = Result<DbResponse, ClientError>>,
 {
     if !matches!(request, DbRequest::TxCommit { .. }) {
-        return Err(ClientError::Protocol("expected commit request".into()));
+        return Err(ClientError::not_sent("expected commit request"));
     }
     match send.await? {
         DbResponse::TxCommitted { transaction } => CommitResult::from_transaction(transaction),

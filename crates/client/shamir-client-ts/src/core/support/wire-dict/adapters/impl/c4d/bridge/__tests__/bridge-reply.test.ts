@@ -381,6 +381,24 @@ describe('numeric dial bridge: reply projection', () => {
     });
     expect(projectTransactionInfo({
       tx_id: 7,
+      status: 'aborted',
+      reason: { code: 2, repo: 0 },
+      materialized: false,
+    })).toMatchObject({
+      tx_id: 7n,
+      status: 'aborted',
+      reason: 'dictionary_mismatch',
+      materialized: false,
+    });
+    const marked = projectTransactionInfo({
+      tx_id: 7,
+      status: 'aborted',
+      reason: { code: 2, repo: 0 },
+      materialized: false,
+    }) as Record<symbol, unknown>;
+    expect(marked[Symbol.for('shamir.dictionaryFenceRepo')]).toBe(0);
+    expect(projectTransactionInfo({
+      tx_id: 7,
       status: 'committed',
       error: { code: 14 },
       materialized: true,

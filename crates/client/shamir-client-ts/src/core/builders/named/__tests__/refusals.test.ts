@@ -9,7 +9,7 @@ import { isOutcomeUnknown } from '../../../support/errors.js';
 import { untag } from '../../../support/dictionary/__tests__/named-vectors/tags.js';
 import type { WriteValue } from '../../../types/write/write.js';
 import { migrationFloat as float } from '../../admin/schema-migration/model/float.js';
-import { functionalIndex } from '../../ddl/index.js';
+import { field, functionalIndex, setTableSchema } from '../../ddl/index.js';
 import { createCursor } from '../../read/cursor.js';
 import { filter } from '../../read/filter.js';
 import { Query } from '../../read/query.js';
@@ -49,6 +49,18 @@ const STORED = '$.batch.queries._.values[0].body';
 const VALUE = '$.batch.queries._.where.value';
 
 describe('refused in a batch', () => {
+  it('gives the limitation for a literal document schema default without rejecting floats or record fields', () => {
+    const schema = setTableSchema('users', [
+      field(['settings']).any().default({ theme: 'dark' }).build(),
+    ]);
+    const error = refusalOf(() => toNamedRequest(schema, { db: 'app' }));
+    expect(error.reason).toMatch(/literal document defaults are not supported.*no named document form/);
+    expect(() => toNamedRequest(setTableSchema('users', [
+      field(['score']).f64().default(float(5)).build(),
+    ]), { db: 'app' })).not.toThrow();
+    expect(() => toNamedRequest(insert('users', { default: { theme: 'dark' } }), { db: 'app' })).not.toThrow();
+  });
+
   it.each<[what: string, build: () => BatchBody, place: string, reason: RegExp]>([
     ['a number that has lost digits', () => body(2 ** 53), STORED, /pass a bigint/],
     ['a float that looks like such a number', () => body(1e300), STORED, /float\(n\) for a float/],

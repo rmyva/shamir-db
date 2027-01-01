@@ -28,7 +28,7 @@ use super::super::common::*;
 /// scores[i] }`, with a SORTED INDEX on `score` (no schema binding — F-53b's
 /// `probe_index_seek_eligible` only requires index coverage, not a schema
 /// type gate, unlike `Keyset` mode's `order_by_column_is_schema_typed_scalar`).
-async fn build_handler_with_sorted_index_scores(
+pub(crate) async fn build_handler_with_sorted_index_scores(
     scores: &[i64],
     cursor_limits: CursorLimitsCap,
 ) -> ShamirDbHandler {

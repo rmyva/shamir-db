@@ -103,6 +103,9 @@ pub trait BootstrapMeta: Send + Sync {
     fn bootstrap_token_active(&self) -> bool;
     fn bootstrap_username(&self) -> Option<String>;
     fn bootstrap_token_path(&self) -> Option<PathBuf>;
+    fn bootstrap_token_file_record(&self) -> Result<Option<(PathBuf, [u8; 32])>, MetaError> {
+        Ok(None)
+    }
     fn set_bootstrap_token(
         &self,
         username: &str,

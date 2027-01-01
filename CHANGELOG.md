@@ -58,6 +58,8 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+- **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
+
 ### mcp-jack: guide, specification and live tests
 - The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
   experimental listener on to the first request of an agent with the least rights, and tells what
@@ -102,6 +104,24 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- A cursor over a query with `limit`, `offset`, `page` or `after` is refused with
+  `validation`. The server dropped them in silence and gave all rows. The clients refuse
+  such a query before anything is sent, and `data query --page-size` of the shell refuses
+  a document with `limit` or `offset` (#2839). Rust: `cursor::try_create_cursor` and
+  `check_cursor_query` are new, and `QueryBuildError` has a new variant `PageOnCursor`.
+- `create_publication` and `create_replication_profile` no longer replace one of the same
+  name. The same content again is a success; other content is refused with `exists`. To
+  change a publication, drop it and create it again (#2842).
+- The names `superuser` and `replicator` are refused in every list of roles, in
+  `grant_role` and in `revoke_role`. Granting `replicator` and revoking either of them was
+  answered with a success and changed no right. Use `set_superuser` and `set_replicator`
+  (#2840).
+- `create_user` in a batch stores the name as `create_scram_user` and the login do: in
+  lower case and in its common Unicode form. Its reply has the stored name. Before,
+  `Alice` was stored as it was sent, and nobody could log in to it. A taken name is
+  refused with `user_exists` (before: `invalid_request`), a name no login can have with
+  `invalid_username`. The name of `--bootstrap-user` is stored in the same form. Rust:
+  `CreateUserInput` of `shamir-connect` has no `roles` any more; they were dropped (#2854).
 - Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
   that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an
   exhaustive `match` must follow. The numeric codec refuses the field ids from 2^63 + 2^40
@@ -114,6 +134,44 @@ What changed for those who built from source before is in
   dropped it, so the rule had no default and an insert without a required field failed. A
   rule object that has no default leaves the member out instead of `default: null`; the
   rules `getTableSchema` gives do so (#2811).
+- Refusal outcomes and retries depend on the request path, not one blanket
+  cross-client rule. For a batch containing a `call`, an unmarked
+  `dictionary_mismatch` is outcome-unknown and is not retried. A marked outer
+  repository-scope fence proves the batch did not start and permits one retry
+  even with a `call`; the marker is not required for every safe retry of batches
+  without a `call`, which follow each client's normal refusal rules. Rust
+  `execute_named` still does not retry batches carrying typed schema field ids.
+  Raw `tx_commit` and named-form commit requests treat `tx_not_found`,
+  `tx_wrong_db` and `access_denied` as outcome-unknown, as they do a commit
+  `timeout`. Managed single-transaction commits (`Transaction::commit` in Rust
+  and `db.tx()` in TypeScript/Node) classify those three refusals from that
+  commit attempt as nothing applied, but do not make a commit timeout known.
+  `wal_requires_reopen`; `unknown_table` and `server_busy` beside a write and
+  `subscribe`; and administrative operations refused after their first step
+  remain outcome-unknown. A refused read-only request is known not to have
+  written. For an aborted transactional batch containing administrative
+  operations, Rust `execute_transactional` converts
+  `ClientError::TransactionOutcome` to `ClientError::Db` with an unknown
+  outcome; TypeScript and Node keep the aborted reply, while named form reports
+  unknown outcome when administrative effects may survive. The shell prints
+  unknown outcomes as `outcome_unknown` and exits 7 (#2838).
+- A request with a one-time proof or challenge (`ChangePasswordVerify`, `AddAuthKey`) is
+  never retryable as it is. Rust gives a passing refusal of it as
+  `ClientError::ProofSpent`, whose source is the server's refusal; TypeScript also takes
+  `retry_with_backoff` and `refresh_or_backoff` away (#2838).
+- TypeScript client: a request is copied when it is sent. Changing the caller's object
+  afterwards changes neither what is retried nor how a refusal is judged (#2838).
+- Rust client: the ordinary `execute` and `tx_execute` refuse, before sending, schema rules
+  that were read under another dictionary, as `execute_named` does (#2852).
+- Rust client: the client refusal before sending is now `ClientError::NotSent`,
+  not `ClientError::Protocol`, whose `is_outcome_unknown()` is true (#2838).
+- TypeScript and Node clients: schema reads preserve the shape accepted by
+  `setTableSchema`, keeping field names and expressions intact. A literal document
+  schema default has no named-form representation and is explicitly refused there.
+  A whole-number float in a schema rule is returned as `float(n)`, including `min`
+  and `max`, and from `fromNamedReply`; it coerces and prints like its numeric value,
+  but is a wrapper, not strictly equal (`===`) to a primitive number. Defaults with
+  no named representation contain `{ $unnamed: … }` (#2852).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -124,9 +182,7 @@ What changed for those who built from source before is in
   differs from the url is refused, as are more than 1024 request headers. On Windows
   revoked certificates are no longer detected, and a public root certificate that is
   not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
-- Administrative shell: a write whose connection was lost after it was sent ends
-  with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
-  code 2, which a script could take for a connection that never opened.
+- Administrative shell: an ambiguous refused write is reported as `outcome_unknown` (exit 7), with its allowlisted stable `server_code` shown beside it. A lost reply is described separately from a refusal that replied but may have partial effects; unknown server strings remain redacted (#2838).
 - Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a
@@ -166,6 +222,49 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- `create_scram_user` and `create_user` store a user together with its roles, in one write.
+  With the role `replicator`, or after a failed second write, a user without roles stayed
+  behind an answer that said the request had failed (#2840).
+- A user operation whose write fails in the storage is answered with `internal`, because
+  the user may be stored all the same. Before, it was `invalid_request`, which says that
+  nothing was changed (#2840).
+- Random-token bootstrap commits the token's path and digest record before account insertion. If an account flush is uncertain, the file and record are kept because the account may already exist with that token as its password. A later boot can replace an orphan record only when its tracked file is absent, or is the default one and still matches the recorded digest; changed or unrelated token material is refused and left untouched.
+- User administration resolves accounts by exact stored spelling first, then by the normalized login form; replies use the stored spelling. `DROP USER` is the exception: it requires the exact stored spelling. Another spelling returns `not_found`, or `existed: false` with `if_exists`. In the interactive shell without `--yes`, `user drop` first resolves and displays the actual stored name and requires that exact name as confirmation; scripted `user drop ... --yes` sends only the supplied spelling and does not resolve an alias locally. Use the spelling from `user list` or the startup warning for a legacy account.
+- A legacy `Admin` stored with uppercase letters cannot log in and cannot be renamed. `recover-superuser` refuses non-login-form accounts and does not promote ordinary ones. It refuses a changed or mismatching tracked token file; if its file record is missing or the tracked file is already absent, no old file is deleted. An orphan token record whose account no longer exists can be retired during recovery, and a present file is removed only when its digest matches. A free bootstrap name can create a separate superuser only when none exists; it does not repair an old account. Keep a verified offline backup and do not reinitialize data. Before promoting a bootstrap account that may still use its one-time token as password, set a known password in the token-authenticated session or drop and recreate it.
+
+- A subscription start failure or deferral is persisted in `status_message` with its reason; a stale binding generation cannot replace or clear the current subscription's note. A successful start clears the current note.
+- Cursor page metadata now reports the requested `page_size`, accurate `has_next`, and the total number of rows in the entire query on every page when `count_total` is set (#2854).
+- Embedded API: a request of an interactive transaction uses the repository it was checked
+  against, also when a rename gives the name to another one in between; before, it could leave
+  a record lock in the other repository for ever. A COMMIT whose future is dropped before its
+  first poll releases the locks of the transaction (#2868).
+- Filters: a decimal stored in a record is compared with a whole column of an earlier result as with
+  one value of it. `IN` did not find `1.50` in a column with `1.5`, and `NOT IN` gave the row (#2864).
+  The same for `contains_any`, `contains_all` and lists. In both `contains` filters a column
+  (`[].field`) now stands for its values, not for one list; `contains_all` is not met when a row of the
+  column lacks the field.
+- Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
+- A `dictionary_mismatch` retry follows each client's refusal rules; a marker
+  is not needed for every safe retry. For a batch containing a `call`, only the
+  server's `repo` marker on an outer repository-scope fence proves no operation
+  ran and allows retry. Without it, the mismatch may come from the function
+  after it wrote. Rust `execute_named` also stops instead of retrying batches
+  with typed schema field ids from an earlier read (#2838).
+- Clients: field names of a repository that takes over a name in the same batch (`rename_repo` to
+  it; in TypeScript and Node also `create_repo` after `drop_repo`) are refused before anything is
+  sent. They were lowered with the dictionary of the repository that is gone; the server did
+  everything and refused at the end (#2838).
+- TypeScript and Node clients: a write without field names, such as `insert('items', {})` or a
+  record that is one expression, no longer fails in a client that has not read the dictionary yet
+  (#2838).
+- Rust client: `execute_named` takes the typed rules of a schema that was read
+  (`set_table_schema_scoped`). They name no field, so they were refused as sent without their
+  dictionary (#2852).
+- TypeScript: the types of `aggregate` and `aggregate_fn` have `input`, a value per row (#2852).
+- TypeScript and Node clients: a table whose schema has a default with a deeply nested condition
+  can be read; `getTableSchema` failed with `nested slice depth budget exceeded` (#2852).
+- A replica could not be seeded from a repository in which one commit had written two or more
+  rows of a table: the leader refused with `corrupt history timestamp` (#2861).
 - TypeScript client: `ws` 8.23.4. A hostile server could keep a program in Node busy with crafted
   WebSocket frames (GHSA-25qv-j4h4-x525). GHSA-8862-65x6-997w does not concern the client, which
   does not use compression.

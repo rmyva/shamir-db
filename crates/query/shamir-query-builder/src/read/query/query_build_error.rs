@@ -7,6 +7,8 @@
 //! performs the same construction plus a validation pass and returns this error
 //! on a semantically ill-formed query.
 
+use shamir_query_types::read::Pagination;
+
 /// Validation error returned by [`super::Query::try_build`].
 ///
 /// [`super::Query::build`] (the legacy infallible path) does NOT surface these —
@@ -48,4 +50,8 @@ pub enum QueryBuildError {
         /// The offending (zero) page size.
         page_size: u64,
     },
+    /// The query of a cursor has a `limit`, `offset`, `page` or `after`. The
+    /// cursor makes the pages itself, and the server refuses such a query.
+    #[error("{}", Pagination::REFUSED_ON_A_CURSOR)]
+    PageOnCursor,
 }

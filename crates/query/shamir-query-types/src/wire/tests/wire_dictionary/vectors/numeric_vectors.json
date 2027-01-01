@@ -5508,7 +5508,12 @@
   {"name":"dbrequest-reject-revoke-auth-key-missing-kid","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"811f8100c0"},
   {"name":"dbrequest-reject-begin-auth-key-enrollment-unknown-algorithm","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"811d8400c0010502c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a36c6162"},
   {"name":"dbresponse-reject-auth-key-added-nil-key","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"811e8100c0"},
+  {"name":"dbresponse-auth-keys-listed-user","family":"root","type":"DbResponse","kind":"accept","variant":"auth_keys_listed","hex":"811c8200928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f070401a5616c696365"},
+  {"name":"dbresponse-auth-key-enrollment-challenge-user","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_enrollment_challenge","hex":"811d8400a463682d3101c40307080902cd138803a5616c696365"},
+  {"name":"dbresponse-auth-key-added-user","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_added","hex":"811e82008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c0070401a5616c696365"},
+  {"name":"dbresponse-auth-key-revoked-user","family":"root","type":"DbResponse","kind":"accept","variant":"auth_key_revoked","hex":"811f8200a36b2d3101a5616c696365"},
   {"name":"dbresponse-reject-auth-key-revoked-wrong-kid-type","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"811f810005"},
+
   {"name":"typed-reply-export-start-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81008100a56578702d31"},
   {"name":"typed-reply-export-status-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81018600a56578702d310103020203cd012c04ce0001117005aa6578702d312e64756d70"},
   {"name":"typed-reply-export-status-failed-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81018600a56578702d3101040200030004000602"},
@@ -5533,6 +5538,8 @@
   {"name":"dbrequest-kick-sessions-all","family":"root","type":"DbRequest","kind":"accept","variant":"kick_sessions","hex":"81218300a3626f6201c002c0"},
   {"name":"dbrequest-kick-sessions-one","family":"root","type":"DbRequest","kind":"accept","variant":"kick_sessions","hex":"81218300a5616c696365010702a23030"},
   {"name":"dbresponse-sessions-ended","family":"root","type":"DbResponse","kind":"accept","variant":"sessions_ended","hex":"8120810002"},
+  {"name":"dbresponse-sessions-ended-user","family":"root","type":"DbResponse","kind":"accept","variant":"sessions_ended","hex":"812082000201a5616c696365"},
+
   {"name":"dbrequest-reject-logout-nil-choice","family":"root","type":"DbRequest","kind":"reject","error":"decode","hex":"81208100c0"},
   {"name":"dbrequest-open-rest-session","family":"root","type":"DbRequest","kind":"accept","variant":"open_rest_session","hex":"81228100b364622e6578616d706c652e636f6d3a38343433"},
   {"name":"dbrequest-issue-rest-nonces","family":"root","type":"DbRequest","kind":"accept","variant":"issue_rest_nonces","hex":"8123810004"},

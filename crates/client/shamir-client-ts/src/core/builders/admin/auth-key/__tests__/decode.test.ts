@@ -89,7 +89,7 @@ describe('decodeAuthKeyView', () => {
 
 describe('decodeAuthKeysListed', () => {
   it('decodes keys and drops extra fields', () => {
-    expect(decodeAuthKeysListed({ keys: [viewSource], extra: true })).toStrictEqual({ keys: [typedView] });
+    expect(decodeAuthKeysListed({ keys: [viewSource], user: 'alice', extra: true })).toStrictEqual({ keys: [typedView], user: 'alice' });
   });
 
   it.each([
@@ -103,8 +103,8 @@ describe('decodeAuthKeysListed', () => {
 
 describe('decodeAuthKeyEnrollmentChallenge', () => {
   it('decodes a challenge', () => {
-    expect(decodeAuthKeyEnrollmentChallenge({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000 }))
-      .toStrictEqual({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000n });
+    expect(decodeAuthKeyEnrollmentChallenge({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000, user: 'alice' }))
+      .toStrictEqual({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000n, user: 'alice' });
   });
 
   it.each([
@@ -121,14 +121,25 @@ describe('decodeAuthKeyEnrollmentChallenge', () => {
 
 describe('decodeAuthKeyAdded and decodeAuthKeyRevoked', () => {
   it('decodes auth_key_added', () => {
-    expect(decodeAuthKeyAdded({ key: viewSource })).toStrictEqual({ key: typedView });
+    expect(decodeAuthKeyAdded({ key: viewSource, user: 'alice' })).toStrictEqual({ key: typedView, user: 'alice' });
     expectShapeMismatch(() => decodeAuthKeyAdded({ key: { ...viewSource, kid: 1 } }));
     expectShapeMismatch(() => decodeAuthKeyAdded({}));
   });
 
   it('decodes auth_key_revoked', () => {
-    expect(decodeAuthKeyRevoked({ kid: 'k-1' })).toStrictEqual({ kid: 'k-1' });
+    expect(decodeAuthKeyRevoked({ kid: 'k-1', user: 'alice' })).toStrictEqual({ kid: 'k-1', user: 'alice' });
     expectShapeMismatch(() => decodeAuthKeyRevoked({ kid: 1 }));
+  });
+
+  it('decodes legacy replies without their appended user member and validates present values', () => {
+    expect(decodeAuthKeysListed({ keys: [] }).user).toBeNull();
+    expect(decodeAuthKeyEnrollmentChallenge({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000 }).user).toBeNull();
+    expect(decodeAuthKeyAdded({ key: viewSource }).user).toBeNull();
+    expect(decodeAuthKeyRevoked({ kid: 'k-1' }).user).toBeNull();
+    expectShapeMismatch(() => decodeAuthKeysListed({ keys: [], user: false }));
+    expectShapeMismatch(() => decodeAuthKeyEnrollmentChallenge({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000, user: false }));
+    expectShapeMismatch(() => decodeAuthKeyAdded({ key: viewSource, user: false }));
+    expectShapeMismatch(() => decodeAuthKeyRevoked({ kid: 'k-1', user: false }));
   });
 });
 
@@ -139,9 +150,9 @@ describe('send helpers', () => {
   }
 
   it('sendListAuthKeys sends exactly the builder output and decodes', async () => {
-    const { send, calls } = spy({ kind: 'auth_keys_listed', keys: [viewSource] });
+    const { send, calls } = spy({ kind: 'auth_keys_listed', keys: [viewSource], user: 'alice' });
     const result = await sendListAuthKeys(send, { forUser: 'alice' });
-    expect(result).toStrictEqual({ keys: [typedView] });
+    expect(result).toStrictEqual({ keys: [typedView], user: 'alice' });
     expect(calls).toStrictEqual([{ op: 'list_auth_keys', for_user: 'alice' }]);
   });
 
@@ -153,9 +164,9 @@ describe('send helpers', () => {
   });
 
   it('sendBeginAuthKeyEnrollment sends once and decodes the challenge', async () => {
-    const { send, calls } = spy({ kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce, expires_at_ns: 5000 });
+    const { send, calls } = spy({ kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce, expires_at_ns: 5000, user: 'alice' });
     const result = await sendBeginAuthKeyEnrollment(send, pub32, 'lab');
-    expect(result).toStrictEqual({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000n });
+    expect(result).toStrictEqual({ challenge_id: 'ch-1', nonce, expires_at_ns: 5000n, user: 'alice' });
     expect(calls).toHaveLength(1);
   });
 
@@ -171,9 +182,9 @@ describe('send helpers', () => {
   });
 
   it('sendAddAuthKey sends once and decodes the added key', async () => {
-    const { send, calls } = spy({ kind: 'auth_key_added', key: viewSource });
+    const { send, calls } = spy({ kind: 'auth_key_added', key: viewSource, user: 'alice' });
     const result = await sendAddAuthKey(send, 'ch-1', pub32, sig64);
-    expect(result).toStrictEqual({ key: typedView });
+    expect(result).toStrictEqual({ key: typedView, user: 'alice' });
     expect(calls).toStrictEqual([{
       op: 'add_auth_key', for_user: null, challenge_id: 'ch-1', public_key: pub32, signature: sig64,
     }]);
@@ -196,8 +207,8 @@ describe('send helpers', () => {
   );
 
   it('sendRevokeAuthKey sends and decodes', async () => {
-    const { send, calls } = spy({ kind: 'auth_key_revoked', kid: 'k-1' });
-    await expect(sendRevokeAuthKey(send, 'k-1')).resolves.toStrictEqual({ kid: 'k-1' });
+    const { send, calls } = spy({ kind: 'auth_key_revoked', kid: 'k-1', user: 'alice' });
+    await expect(sendRevokeAuthKey(send, 'k-1')).resolves.toStrictEqual({ kid: 'k-1', user: 'alice' });
     expect(calls).toStrictEqual([{ op: 'revoke_auth_key', for_user: null, kid: 'k-1' }]);
   });
 

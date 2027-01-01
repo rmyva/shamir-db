@@ -300,13 +300,14 @@ function dbErrorDetail(error: ShamirDbErrorShape): string {
 /**
  * Faults that do not prove the apply changed nothing (the mirror of
  * `may_follow_an_applied_step` in `error.rs`): a reply replaced after the run,
- * a malformed reply, a write-ahead log in doubt, and the coarse `validation`,
- * which also carries limits met on the way.
+ * by its size or by a cancellation, a malformed reply, a write-ahead log in
+ * doubt, and the coarse `validation`, which also carries limits met on the way.
  */
 const MAY_FOLLOW_AN_APPLIED_STEP: ReadonlySet<string> = new Set([
   'internal',
   'timeout',
   'result_too_large',
+  'cancelled',
   'validation',
   'wal_durability',
   'wal_outcome_unknown',

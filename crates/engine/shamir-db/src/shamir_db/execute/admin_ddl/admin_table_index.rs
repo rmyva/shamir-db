@@ -100,7 +100,7 @@ impl ShamirAdminExecutor {
             .map(crate::engine::repo::to_mvcc_retention);
         if rules.is_empty() && retention.is_none() {
             self.shamir
-                .add_table_as_locked(
+                .add_table_as_locked::<true>(
                     &self.db_name,
                     &op.repo,
                     &op.create_table,

@@ -1,10 +1,10 @@
 //! Administrative operations and requests. Most have more than one step, so only
 //! a code from before the first step says that nothing happened.
 
+use shamir_query_types::batch::refusal::codes::GUARDS;
 use shamir_query_types::wire::WireFaultCode as Code;
 
 use super::refusals::{check, refusal, INSERT};
-use crate::reply::guarded;
 use crate::tables::tables;
 use crate::tests::cases::{admin, ddl, migrations, roots, Case};
 use crate::tests::replies::support::plan_of;
@@ -242,7 +242,7 @@ fn codes_that_prove_nothing() {
 fn the_guarded_operations_are_in_the_tables() {
     let tables = tables().unwrap();
     let known = ["BatchOp", "DbRequest"].map(|name| tables.enumeration(name).unwrap());
-    for name in guarded() {
+    for name in GUARDS.iter().flat_map(|guard| guard.of) {
         let is_known = known.iter().any(|def| def.variant(name).is_some());
         assert!(is_known, "{name} is no operation");
     }

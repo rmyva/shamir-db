@@ -74,6 +74,27 @@ pub enum ClientError {
     #[error("protocol: {0}")]
     Protocol(String),
 
+    /// The client did not send the caller's request: it cannot be built, or a
+    /// local validation step refused it. A prerequisite request may already
+    /// have been sent.
+    #[error("not sent: {0}")]
+    NotSent(String),
+
+    /// The caller's request was not sent because a prerequisite failed. The
+    /// server may have replied to the prerequisite, and the source keeps that
+    /// typed error and error chain intact.
+    #[error("not sent: {0}")]
+    BeforeSending(#[source] Box<ClientError>),
+
+    /// Refreshing a dictionary after the server refused the caller's request
+    /// failed. Keep the typed refresh failure and its source chain intact.
+    #[error("dictionary refresh failed after refusal: {0}")]
+    RefreshFailed(#[source] Box<ClientError>),
+
+    /// The server replied but did not establish the named subscription.
+    #[error("named subscription unavailable for op slot {slot}")]
+    NamedSubscriptionUnavailable { slot: u64 },
+
     /// Server replied with an envelope-level error. The envelope carries a
     /// single string which IS the spec §14 code (e.g. `session_expired`,
     /// `session_invalidated`, `rate_limited`) — there is no separate
@@ -90,6 +111,12 @@ pub enum ClientError {
         fault: Option<Box<WireFault>>,
         outcome: LostOutcome,
     },
+
+    /// A refusal that would pass, of a request whose one-time proof or
+    /// challenge it used up: the same request can not be sent again. The
+    /// source is the server's refusal.
+    #[error("the one-time proof of the request is used up: {0}")]
+    ProofSpent(#[source] Box<ClientError>),
 
     /// The server is not the pinned one: its key differs, or its proof of the
     /// key did not verify. A verified signed rotation rides on the error and is

@@ -313,7 +313,7 @@ const next = await client.fetchNext(first.cursor_id, 500); // свой разм�
 await client.cancelCursor(first.cursor_id);
 ```
 
-Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
+Курсор отдаёт все строки запроса. Запрос с `limit()`, `offset()`, `page()` или `after()` отклоняется до отправки; чтобы остановиться раньше, выйдите из цикла или вызовите `cancelCursor`. Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
 
 ## Подписки
 
@@ -455,7 +455,7 @@ const listed = await rest.request({ op: 'ping' });          // любой зап
 ## Ошибки и секреты
 
 - Ошибки уровня базы приходят как `ShamirDbError` с полями `.code`, `.retryable` и `.clientAction`; ошибки чтения по версии — его подкласс `VisibilityError` (у `as_of_visibility_timeout` есть `requested`, `visible_through`, `blocking_version`).
-- Операции нетранзакционного пакета коммитятся по одной, а ошибка одна: отказ такого пакета с записью приходит с `unknownOutcome: true` и `retryable: false` — часть могла примениться, сверьтесь до повтора. Правило и исключения — в [`client-matrix.md`](./client-matrix.md#оставшиеся-различия-клиентов).
+- Операции нетранзакционного пакета коммитятся по одной, а ошибка одна: отказ такого пакета с записью приходит с `unknownOutcome: true` и `retryable: false` — часть могла примениться, сверьтесь до повтора. Неизвестен исход и у одной административной операции, если код не доказывает, что ни один её шаг не выполнен. У доказанного отказа `unknownOutcome` — `false`; без пакета `@shamir/client` об этом говорит только код. Правило и исключения — в [`client-matrix.md`](./client-matrix.md#оставшиеся-различия-клиентов).
 - Сессия и конверт: `ServerEnvelopeError` (`.code` от сервера), `ReconnectRequiredError`, `ConnectionClosedError` (`.cause`), `ServerIdentityChangedError`, `RequestTimeoutError`, `UnknownServerError`, `PasswordChangedError`. `retryable` — только `RequestTimeoutError` чтения и `ServerEnvelopeError` `rate_limited`; после потери ответа на запись исход неизвестен. После потери соединения каждый следующий вызов отклоняется `ConnectionClosedError` с `unknownOutcome: false`. `ConnectTimeoutError` (`.phase`: `connect` или `handshake`) — `retryable`: запрос ещё не отправлялся. Прочие ошибки транспорта и входа — обычный `Error`.
 - Имена TypeScript для тех же случаев тоже экспортированы: `ConnectionLostError` (= `ConnectionClosedError`), `ShamirServerError` (= `ServerEnvelopeError`), `ShamirTimeoutError` (основа `RequestTimeoutError` и `ConnectTimeoutError`), `HandshakeVersionMismatchError` (= `LoginRefusedError`).
 - Вход и REST: `LoginRefusedError` (сервер закрыл вход без ответа: лимит, блокировка, 16 сессий), `ChallengeLayoutError`, `SessionAuthError` (`.code`), `RestConfigError`. После `logout()` каждый вызов сервера отклоняется `LoggedOutError`, после `close()` и `disconnect()` — `ConnectionClosedError` с `unknownOutcome: false`.

@@ -644,8 +644,10 @@ export class ShamirClient {
    * Requires a superuser session AND an HMAC confirmation tag — the tag is
    * unconditional (every call signs it), mirroring `setSuperuser`'s gate
    * (task #604). The server runs Argon2id with its KDF defaults and writes
-   * the durable user record. `roles: ["superuser"]` grants admin powers;
-   * other strings are app-defined.
+   * the durable user record, under the name in lower case and in its common
+   * Unicode form: the reply has the stored name. `roles` are labels of the
+   * application and give no rights; `superuser` and `replicator` are refused
+   * there, use `setSuperuser` and `setReplicator`.
    */
   async createScramUser(
     name: string,
@@ -699,7 +701,7 @@ export class ShamirClient {
   /** What the new key signs for `addAuthKey`: this session's server and account (or `forUser`). */
   authKeyEnrollmentTranscript(
     publicKey: Uint8Array,
-    challenge: AuthKeyEnrollmentChallenge,
+    challenge: Omit<AuthKeyEnrollmentChallenge, 'user'>,
     options?: AuthKeyListOptions,
   ): Uint8Array {
     const account = options?.forUser ?? this._normalizedUser;
@@ -769,7 +771,9 @@ export class ShamirClient {
    * Open a server-side cursor over `query` on database `db` and return an
    * idiomatic {@link CursorIterator} — usable via
    * `for await (const record of client.streamCursor(...)) { ... }`.
-   * `pageSize` bounds each page; change it with `setPageSize`. `options.signal`
+   * `pageSize` bounds each page; change it with `setPageSize`. The cursor gives
+   * all rows: with a query that has `limit()`, `offset()`, `page()` or `after()`
+   * the first `next()` throws and sends nothing. `options.signal`
    * aborts the page fetches, never the closing `cancel_cursor`.
    */
   streamCursor(

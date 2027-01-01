@@ -31,6 +31,9 @@ created.name;    // 'alice'
 created.user_id; // Uint8Array(16)
 ```
 
+The name is stored in lower case and in its common Unicode form, exactly as the
+login looks for it: `Alice` is stored as `alice`, and `created.name` says so. For account administration, the server first tries the exact stored spelling, then the normalized login form; replies that include the account name use its stored spelling. This resolution also applies to role grants/revokes, account flags, key administration and session kicking. `drop_user` is exact-only: a different spelling returns `not_found`, or `existed: false` when `if_exists` is used. In the interactive shell, `user drop` resolves the account and asks you to type its actual stored spelling; scripted `user drop NAME --yes` sends only `NAME`, and the server still requires an exact match. To remove a legacy account, use its exact stored spelling from `user list` or a startup warning. If the user name is already taken, creation returns `user_exists`; a name with a space or control character is `invalid_username`. `internal` means that the server cannot say whether the user was stored: look at the list before trying again.
+
 The server assigns the user a random 64-bit `principal64` (a projection of the
 16-byte `user_id`, NOT a hash of the name). This ID is used in `chown`,
 `addGroupMember`/`removeGroupMember` and so on. The client cannot compute it
@@ -90,6 +93,20 @@ await Batch.create('revoke')
 Rights on resources are not set by roles. They are set by Shomer
 (owner/group/mode, §2–§5).
 
+`superuser` and `replicator` are not roles. They are flags of the account, and
+each has a call of its own: `client.setSuperuser(name, on)` and
+`client.setReplicator(name, on)`. The server refuses these two names in `roles`,
+in `grantRole` and in `revokeRole` with `invalid_request`, and changes nothing.
+An account for a replica is made in two steps:
+
+```ts
+await client.createScramUser('replica', 'replica-password', []);
+await client.setReplicator('replica', true);
+```
+
+A user is stored together with its roles. After a refusal there is no user
+without them.
+
 ### Introspection
 
 ```ts
@@ -145,7 +162,7 @@ await Batch.create('chown-db')
   .execute(client, 'default');
 ```
 
-`owner` is the user's `principal64` (`await client.resolvePrincipal(name)`).
+`owner` is the user's `principal64` (`await client.resolvePrincipal(name)`). The shell's `chown` resolves an owner name from `user list`, exact stored spelling first and normalized login form second; it sends the resolved numeric ID to the server.
 
 ### chgrp — assign a group
 
@@ -442,8 +459,8 @@ entries). Do not keep in them anything that other functions must not see.
 
 **Replicator and repository rights.** An account with the `replicator` flag and
 `r` on a repository receives the whole change stream of that repository: every
-table, whatever the mode of the table. Grant it only to a replica that may hold
-all of that data.
+table, whatever the mode of the table. A publication does not limit it. Grant it
+only to a replica that may hold all of that data.
 
 **Dropping a user.** A user who still owns databases, repositories, tables,
 functions, function folders, groups or validators is not dropped. The refusal

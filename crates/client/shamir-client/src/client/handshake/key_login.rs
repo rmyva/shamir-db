@@ -246,7 +246,7 @@ where
 
     let hello_bytes = KeyLoginHelloFrame::from_hello(&hello, &req.canonical_authority)
         .encode()
-        .map_err(|e| ClientError::Protocol(format!("key login hello encode: {e}")))?;
+        .map_err(|e| ClientError::not_sent(format!("key login hello encode: {e}")))?;
     write_frame(&mut *w, &hello_bytes)
         .await
         .map_err(|e| ClientError::transport("send key login hello", e))?;
@@ -327,7 +327,7 @@ where
     };
     let proofs_bytes = proofs_frame
         .encode()
-        .map_err(|e| ClientError::Protocol(format!("key login proofs encode: {e}")))?;
+        .map_err(|e| ClientError::not_sent(format!("key login proofs encode: {e}")))?;
     write_frame(&mut *w, &proofs_bytes)
         .await
         .map_err(|e| ClientError::transport("send key login proofs", e))?;
