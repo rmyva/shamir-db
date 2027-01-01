@@ -244,6 +244,8 @@ pub(in crate::query::batch) async fn execute_transactional_impl(
                 message: format!("begin_tx: {}", e),
                 code: None,
             })?;
+    #[cfg(any(test, feature = "test-util"))]
+    resolver.transaction_opened(&repo_name).await;
     tx.set_cancel_handle(scope.cancel_handle().cloned());
     // Thread the actor into the tx for commit-time provenance (R2).
     tx.set_actor(actor.clone());

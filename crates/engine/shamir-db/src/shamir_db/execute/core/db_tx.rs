@@ -102,7 +102,7 @@ impl TxCallPause {
         self.release.notify_one();
     }
 
-    async fn park(&self) {
+    pub(crate) async fn park(&self) {
         self.reached.notify_one();
         self.release.notified().await;
     }

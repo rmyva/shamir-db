@@ -202,6 +202,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Transactional batches retain the repository instance selected when the transaction opens, so a name swap before table resolution cannot divert reads or writes to a replacement repository (#2877).
 - Embedded API: a request of an interactive transaction uses the repository it was checked
   against, also when a rename gives the name to another one in between; before, it could leave
   a record lock in the other repository for ever. A COMMIT whose future is dropped before its

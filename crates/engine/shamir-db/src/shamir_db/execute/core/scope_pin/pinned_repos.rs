@@ -61,6 +61,44 @@ impl PinnedRepos {
             .find(|pinned| pinned.name() == repo)
     }
 
+    /// Pin the distinct repositories the transactional request's data ops
+    /// target — the root and every nested body (the same recursive
+    /// `distinct_repos` walk the engine's transactional executor uses for
+    /// root selection). Scoped repositories keep their scope-authorized
+    /// instance. A missing name is refused: the transactional root must not
+    /// silently fall back to a later live lookup.
+    pub(crate) fn extend_repos(
+        &self,
+        db: &DbInstance,
+        repo_names: impl IntoIterator<Item = String>,
+    ) -> Result<Self, BatchError> {
+        let mut repos = self
+            .repos
+            .as_deref()
+            .map(|pinned| pinned.to_vec())
+            .unwrap_or_default();
+        for repo_name in repo_names {
+            if repos.iter().any(|repo| repo.name() == repo_name) {
+                continue;
+            }
+            let Some(repo) = db.get_repo(&repo_name) else {
+                return Err(BatchError::QueryError {
+                    alias: String::new(),
+                    message: format!("Repository '{}' not found", repo_name),
+                    code: None,
+                });
+            };
+            repos.push(repo);
+        }
+        Ok(if repos.is_empty() {
+            self.clone()
+        } else {
+            Self {
+                repos: Some(Arc::from(repos)),
+            }
+        })
+    }
+
     /// Pin the exact repository instances accepted by an interactive
     /// transaction's binding check. Reuse a scope pin when present; otherwise
     /// the one lookup that checks `bound_to` is also retained for resolution.

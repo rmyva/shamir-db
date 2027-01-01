@@ -67,6 +67,13 @@ impl TableResolver for DbTableResolver {
 
 #[async_trait::async_trait]
 impl BatchResolver for DbTableResolver {
+    #[cfg(test)]
+    async fn transaction_opened(&self, _repo_name: &str) {
+        if let Ok(pause) = super::db_tx::TX_EXECUTE_PIN_PAUSE.try_with(Arc::clone) {
+            pause.park().await;
+        }
+    }
+
     fn table_read_exists(&self, _db_name: &str, repo_name: &str, table_name: &str) -> Option<bool> {
         self.pinned
             .resolve(&self.db, repo_name)

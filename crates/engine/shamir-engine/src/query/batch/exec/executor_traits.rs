@@ -17,6 +17,7 @@ use shamir_storage::error::DbResult;
 use shamir_tx::{CancelHandle, CancelState};
 use shamir_types::access::Actor;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 pub use crate::table::TableResolver;
@@ -36,6 +37,24 @@ pub trait BatchResolver: TableResolver {
     /// Cross-repo guard upstream guarantees `repo_name` is well-defined
     /// for transactional batches.
     async fn resolve_repo(&self, repo_name: &str) -> DbResult<crate::tx::RepoCore>;
+
+    /// Test-only seam: called after a transactional batch opens its
+    /// repository tx, with the opened transaction's id. Compiled out of
+    /// production builds — tests enable the `test-util` feature to drive the
+    /// rename-swap regressions.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn transaction_opened(&self, _repo_name: &str, _tx_id: u64) {}
+
+    /// A resolver whose every resolution — `resolve`, `resolve_repo` and the
+    /// table arms alike — answers with the instance `repo_name` resolves to
+    /// NOW, for as long as the returned value lives. The transactional
+    /// executor shadows its resolver with this pin right before `begin_tx`,
+    /// scoping the pin to exactly one transaction (independent loop
+    /// iterations included) without locks or an extra live lookup.
+    /// `None` (the default) keeps per-call live resolution.
+    fn pinned_for(&self, _repo_name: &str) -> Option<Pin<Box<dyn BatchResolver + '_>>> {
+        None
+    }
 
     /// `false` when `table`, resolved for `table_ref`, is not of the
     /// registration the batch was authorized against. Reads memory only.
