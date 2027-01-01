@@ -436,6 +436,19 @@ test('a cursor carries its scope fence and yields named rows page by page', asyn
   assert.equal(decodeRequest(sent[2].bytes).op, 'fetch_next');
 });
 
+// Red before (#2839): the page was sent, and the server dropped it.
+test('a cursor over a query with a page of its own is refused and sends nothing', async () => {
+  const text = { message: 'a cursor gives all rows, page by page: its query has no limit, offset, page or after' };
+  for (const page of [q => q.limit(5), q => q.offset(1), q => q.page(1, 5), q => q.after(['a'])]) {
+    const client = start();
+    await assert.rejects(client.createCursor('shop', page(await byId()), 1), text);
+    const cursor = await client.streamCursor('shop', page(await byId()), 1);
+    await assert.rejects(cursor.next(), text);
+    await cursor.close();
+    assert.equal(sent.length, 0);
+  }
+});
+
 test('a Node cursor abort before send stays known and sends nothing', async () => {
   const client = start();
   const controller = new AbortController();

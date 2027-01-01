@@ -675,10 +675,10 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
         .map((vector) => vector.name),
     ];
     expect([...new Set(expectedAcceptNames)].sort()).toEqual([...acceptVectorNames].sort());
-    expect(accepts.length).toBe(674); // 1104 vectors = 674 accept / 430 reject (#2831: the 16 rows of the server's own reads); 1088 before them, recomputed from the shared Rust JSON (lane #2618 nested-extension round 2: the four nested-unknown accepts ride the DbResponse batch/status/visibility reply payloads and the describe-table `default` expression, plus the tombstone reject).
+    expect(accepts.length).toBe(679); // 1109 vectors = 679 accept / 430 reject: five accepted root responses were added after #2831's 16 server-read rows; 1088 vectors preceded those 16, recomputed from the shared Rust JSON (lane #2618 nested-extension round 2: four nested-unknown accepts ride DbResponse batch/status/visibility reply payloads and the describe-table `default` expression, plus the tombstone reject).
     const rootRejects = vectors.filter((candidate) => candidate.kind === 'reject' && candidate.family === 'root');
     expect(rootRejects.length).toBe(54); // recomputed from the shared Rust JSON
-    expect(vectors.length).toBe(1104);
+    expect(vectors.length).toBe(1109);
   });
 
   it('the standalone AggregateField rejects fail through the slice codec (round C4c-1)', () => {

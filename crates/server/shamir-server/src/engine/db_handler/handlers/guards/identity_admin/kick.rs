@@ -63,10 +63,13 @@ pub(super) fn kick_sessions(
             "handler built without AdminGlue (no user_dir)",
         );
     };
-    let Ok(name) = NormalizedUsername::from_raw(user) else {
+    if NormalizedUsername::from_raw(user).is_err() {
         return db_error_response("validation", "invalid target username");
+    }
+    let Ok(Some(stored)) = admin.user_dir.stored_name(user) else {
+        return db_error_response("not_found", "unknown user");
     };
-    let Some(user_id) = admin.user_dir.user_id(name.as_str()) else {
+    let Some(user_id) = admin.user_dir.user_id(&stored) else {
         return db_error_response("not_found", "unknown user");
     };
     let cut = handler.session_cut();
@@ -89,10 +92,13 @@ pub(super) fn kick_sessions(
             audit,
             session,
             "kick_sessions",
-            name.as_str(),
+            stored.as_str(),
             target,
             count,
         ));
     }
-    DbResponse::SessionsEnded(SessionsEnded { count })
+    DbResponse::SessionsEnded(SessionsEnded {
+        user: Some(stored),
+        count,
+    })
 }

@@ -240,7 +240,9 @@ impl Client {
     /// idiomatic [`futures::Stream`] of records — see
     /// [`crate::cursor_stream::CursorStream`] for the full contract
     /// (pagination, error propagation, and the cleanup tradeoff around
-    /// dropping the stream without calling `close()`).
+    /// dropping the stream without calling `close()`). The cursor makes the
+    /// pages itself: a query with a `limit`, `offset`, `page` or `after` ends
+    /// the stream with an error before anything is sent.
     /// `scopes` is the mandatory §B.6 scope fence (repo name + the
     /// server-issued 16-byte dictionary incarnation). OWNER DECISION
     /// pending: the client has no plumbing to learn the incarnation from

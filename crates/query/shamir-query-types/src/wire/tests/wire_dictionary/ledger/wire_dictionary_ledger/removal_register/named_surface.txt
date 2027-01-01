@@ -252,11 +252,10 @@ crates/net/shamir-connect/src/server/state/ticket.rs	encrypt_ticket_with_cipher	
 crates/server/shamir-server-security/src/security/auth_keys/audit.rs	encode_auth_key_audit	to_vec_named	1	auth-audit	rmp_serde::to_vec_named(record).map_err(|e| Error::Encoding(format!("auth audit encode: {e}")))
 crates/server/shamir-server-security/src/security/auth_keys/record.rs	encode_auth_key	to_vec_named	1	auth-record	rmp_serde::to_vec_named(record).map_err(|e| Error::Encoding(format!("auth key encode: {e}")))
 crates/server/shamir-server-security/src/security/observability/mod.rs	info_handler	to_vec_named	1	info-endpoint	let bytes = rmp_serde::to_vec_named(&body).unwrap_or_default();
-crates/server/shamir-server-security/src/security/user_directory/directory.rs	insert	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
 crates/server/shamir-server-security/src/security/user_directory/directory.rs	invalidate_all_tickets	to_vec_named	1	user-directory	let new_bytes = rmp_serde::to_vec_named(&user)
 crates/server/shamir-server-security/src/security/user_directory/directory.rs	migrate_roles_and_warm	to_vec_named	1	user-directory	let new_bytes = rmp_serde::to_vec_named(&user).map_err(|e| {
+crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs	insert_account	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
 crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs	insert_disabled_import	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
-crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin.rs	insert_with_scope	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&persisted)
 crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	fingerprint	to_vec_named	1	user-directory-admin-fixture	out.extend(rmp_serde::to_vec_named(&user.kdf_params).expect("encode kdf"));
 crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	seed	to_vec_named	1	user-directory-admin-fixture	let damaged_bytes = rmp_serde::to_vec_named(&damaged).expect("encode deterministic seed");
 crates/server/shamir-server-security/src/security/user_directory/directory/directory_admin/hostile_input/fixture.rs	seed	to_vec_named	1	user-directory-admin-fixture	let sibling_bytes = rmp_serde::to_vec_named(&sibling).expect("encode deterministic sibling");

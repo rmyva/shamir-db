@@ -2,12 +2,13 @@
 //! error surfacing, and unknown db/repo error-code tests.
 
 use shamir_db::access::{principal64, Actor};
-use shamir_query_types::read::ReadQuery;
+use shamir_query_types::read::{Pagination, ReadQuery};
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::drop_table;
 use shamir_query_types::batch::BatchError;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_query_types::write::DVal;
 
 use crate::db_handler::config::CursorLimitsCap;
 use crate::version::CURRENT_QUERY_LANG_VERSION;
@@ -540,6 +541,36 @@ async fn create_cursor_against_unknown_repo_reports_unknown_repo_not_unknown_db(
             );
         }
         other => panic!("expected unknown_repo Error, got {other:?}"),
+    }
+}
+
+/// Red before (#2839): the cursor put its own pages in the place of these and
+/// gave all rows, so a client with a limit got more than it had asked for.
+#[tokio::test]
+async fn create_cursor_refuses_a_page_of_the_query() {
+    let handler = build_handler_with_rows(3, CursorLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+    for pagination in [
+        Pagination::LimitOffset {
+            limit: Some(2),
+            offset: 0,
+        },
+        Pagination::LimitOffset {
+            limit: None,
+            offset: 1,
+        },
+        Pagination::page(1, 2),
+        Pagination::after(vec![DVal::Int(1)], None),
+    ] {
+        let query = ReadQuery::new("items").pagination(pagination.clone());
+        let request = create_cursor_req(&handler, query, 1).await;
+        match send(&handler, &session, request).await {
+            DbResponse::Error { fault } => {
+                assert_eq!(fault.code, WireFaultCode::Validation, "{pagination:?}")
+            }
+            other => panic!("{pagination:?} must be refused, got {other:?}"),
+        }
+        assert_eq!(handler.cursor_registry().len(), 0, "{pagination:?}");
     }
 }
 

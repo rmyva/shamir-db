@@ -73,6 +73,7 @@ impl From<ReplScopeBuilder> for ReplScope {
 // ============================================================================
 
 /// Create a named replication-profile template bundling a set of stream rules.
+/// It does not replace: under a taken name the server refuses other streams.
 pub fn replication_profile(name: impl Into<String>) -> ReplicationProfileBuilder {
     ReplicationProfileBuilder {
         name: name.into(),
@@ -166,7 +167,9 @@ impl TryIntoBatchOp for DropReplicationProfile {
 // create_publication
 // ============================================================================
 
-/// Declare a publication that downstream subscribers may pull.
+/// Declare a publication: the scopes a leader advertises. It gives and limits no
+/// access. It does not replace: under a taken name the server refuses other
+/// scopes.
 pub fn publication(name: impl Into<String>) -> PublicationBuilder {
     PublicationBuilder {
         name: name.into(),

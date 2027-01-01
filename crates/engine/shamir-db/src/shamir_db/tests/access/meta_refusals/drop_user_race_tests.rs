@@ -11,6 +11,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -43,6 +44,49 @@ struct RaceResolver {
     dropped: DroppedDirectory,
 }
 
+struct CountingResolver {
+    dropped: DroppedDirectory,
+    ownership_gate: Arc<tokio::sync::RwLock<()>>,
+    name_resolutions: Arc<AtomicUsize>,
+    resolved_under_gate: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PrincipalResolver for CountingResolver {
+    fn resolve(&self, p64: u64) -> Option<PrincipalInfo> {
+        if self.dropped.is_dropped(p64) {
+            return None;
+        }
+        fixture_principals()
+            .into_iter()
+            .find(|principal| principal.principal64 == p64)
+    }
+
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        self.name_resolutions.fetch_add(1, Ordering::SeqCst);
+        if self.ownership_gate.try_read().is_err() {
+            self.resolved_under_gate.store(true, Ordering::SeqCst);
+        }
+        let principals = self.list();
+        principals
+            .iter()
+            .find(|principal| principal.name == name)
+            .or_else(|| {
+                let login_form = name.to_lowercase();
+                principals
+                    .iter()
+                    .find(|principal| principal.name == login_form)
+            })
+            .cloned()
+    }
+
+    fn list(&self) -> Vec<PrincipalInfo> {
+        fixture_principals()
+            .into_iter()
+            .filter(|principal| !self.dropped.is_dropped(principal.principal64))
+            .collect()
+    }
+}
+
 /// The fixture principal set. Deterministic, derived from the same
 /// `principal64_from_username` projection the real directory uses.
 fn fixture_principals() -> Vec<PrincipalInfo> {
@@ -68,6 +112,20 @@ impl PrincipalResolver for RaceResolver {
             .find(|p| p.principal64 == p64)
     }
 
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        let principals = self.list();
+        principals
+            .iter()
+            .find(|principal| principal.name == name)
+            .or_else(|| {
+                let login_form = name.to_lowercase();
+                principals
+                    .iter()
+                    .find(|principal| principal.name == login_form)
+            })
+            .cloned()
+    }
+
     fn list(&self) -> Vec<PrincipalInfo> {
         fixture_principals()
             .into_iter()
@@ -88,6 +146,7 @@ struct GatedDropPort {
     gate: Arc<tokio::sync::Notify>,
     dropped: DroppedDirectory,
     victim: u64,
+    calls: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -103,6 +162,7 @@ impl UserAdminPort for GatedDropPort {
     }
 
     async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         // Reached only after `handle_drop_user`'s ownership check passed,
         // while the ownership gate is held EXCLUSIVE by that handler.
         let _ = self.entered.send(());
@@ -163,11 +223,13 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
     let gate = Arc::new(tokio::sync::Notify::new());
     let dropped = DroppedDirectory::default();
     let alice = principal64_from_username("alice");
+    let drop_calls = Arc::new(AtomicUsize::new(0));
     let port: Arc<dyn UserAdminPort> = Arc::new(GatedDropPort {
         entered: entered_tx,
         gate: gate.clone(),
         dropped: dropped.clone(),
         victim: alice,
+        calls: drop_calls.clone(),
     });
     let shamir = ShamirDb::init_memory()
         .await
@@ -273,6 +335,11 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
         "defect: DROP USER was refused even though it held the ownership gate \
                  exclusive across the whole owned-objects check and port drop",
     );
+    assert_eq!(
+        drop_calls.load(Ordering::SeqCst),
+        1,
+        "the exact-name drop must reach the port exactly once"
+    );
 
     // Required outcome 2: the create must be REFUSED with the owner-liveness
     // message. The admin create-table handler maps the inner `DbError` to an
@@ -310,23 +377,63 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
     );
 }
 
+#[tokio::test]
+async fn drop_user_alternate_spelling_resolves_once_under_the_ownership_gate() {
+    let dropped = DroppedDirectory::default();
+    let name_resolutions = Arc::new(AtomicUsize::new(0));
+    let resolved_under_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_calls = Arc::new(AtomicUsize::new(0));
+    let drop_gate = Arc::new(tokio::sync::Notify::new());
+    drop_gate.notify_one();
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    let ownership_gate = Arc::clone(shamir.ownership_gate());
+    let shamir = shamir
+        .with_principal_resolver(Arc::new(CountingResolver {
+            dropped: dropped.clone(),
+            ownership_gate,
+            name_resolutions: name_resolutions.clone(),
+            resolved_under_gate: resolved_under_gate.clone(),
+        }))
+        .with_user_admin_port(Arc::new(GatedDropPort {
+            entered: tokio::sync::mpsc::unbounded_channel().0,
+            gate: drop_gate,
+            dropped: dropped.clone(),
+            victim: principal64_from_username("alice"),
+            calls: drop_calls.clone(),
+        }));
+    shamir.create_db("testdb").await.expect("create_db");
+    let repo_config =
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+    shamir.add_repo("testdb", repo_config).await.unwrap();
+
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.drop_user(
+        "du",
+        ddl::drop_user("ALICE")
+            .hmac("test")
+            .build()
+            .expect("build op"),
+    );
+    let request = batch.try_build().expect("batch request encoding");
+    shamir
+        .execute("testdb", &request)
+        .await
+        .expect_err("DROP USER requires exact stored spelling");
+    assert_eq!(
+        name_resolutions.load(Ordering::SeqCst),
+        1,
+        "alternate lookup must resolve once while the ownership gate is held"
+    );
+    assert!(
+        resolved_under_gate.load(Ordering::SeqCst),
+        "the resolver must observe the ownership gate held during lookup"
+    );
+    assert_eq!(drop_calls.load(Ordering::SeqCst), 0);
+}
+
 /// Administrator recovery control (task #2630 coverage): a table whose
-/// persisted owner is a STALE principal (the orphan-owner state the race
-/// above must never produce on its own, but which real deployments can
-/// still carry from pre-repair data) is RECOVERABLE by an administrator.
-///
-/// The fixture stamps the catalogue row for `items` with alice's principal
-/// via the system fixture API [`ShamirDb::set_resource_meta`] (run as
-/// System, so no authorization shortcuts are involved), then executes a
-/// REAL `chown` — the full `handle_chown` DDL path, not another
-/// `set_resource_meta` — as System, reassigning the table to the live
-/// `bob`. Because `bob` resolves through the resolver, the owner-liveness
-/// gate lets the write through; note the gate validates only the NEW owner —
-/// it does not re-liveness-check the stale owner being replaced, which is
-/// why chowning away from a dead principal is the recovery path at all. The
-/// test then verifies the new owner is
-/// PERSISTED in the system-store catalogue record itself (read back through
-/// `load_table_record`), not merely reflected in the meta read-back path.
+/// persisted owner is a STALE principal is recoverable by an administrator.
 #[tokio::test]
 async fn admin_recovery_chown_reassigns_a_stale_table_owner_to_a_live_principal() {
     let dropped = DroppedDirectory::default();

@@ -290,20 +290,25 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
   ]),
   'auth_keys_listed': Object.freeze([
     Object.freeze({ index: 0, wire: 'keys', type: 'AuthKeyView', option: false, vec: true, serde: [] }),
+    Object.freeze({ index: 1, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
   ]),
   'auth_key_enrollment_challenge': Object.freeze([
     Object.freeze({ index: 0, wire: 'challenge_id', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 1, wire: 'nonce', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
     Object.freeze({ index: 2, wire: 'expires_at_ns', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 3, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
   ]),
   'auth_key_added': Object.freeze([
     Object.freeze({ index: 0, wire: 'key', type: 'AuthKeyView', option: false, serde: [] }),
+    Object.freeze({ index: 1, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
   ]),
   'auth_key_revoked': Object.freeze([
     Object.freeze({ index: 0, wire: 'kid', type: 'string', option: false, serde: [] }),
+    Object.freeze({ index: 1, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
   ]),
   'sessions_ended': Object.freeze([
     Object.freeze({ index: 0, wire: 'count', type: 'u32', option: false, serde: [] }),
+    Object.freeze({ index: 1, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
   ]),
   'rest_session_opened': Object.freeze([
     Object.freeze({ index: 0, wire: 'handle', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),

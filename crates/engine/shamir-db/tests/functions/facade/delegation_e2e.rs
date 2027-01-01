@@ -430,18 +430,10 @@ impl UserAdminPort for FailingRolePort {
         Ok(false)
     }
     async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
         Ok(())
@@ -593,7 +585,7 @@ async fn revoke_role_other_error_maps_to_query_code() {
 
 /// A `UserAdminPort` whose `create_user` fails with the caller-supplied
 /// message. `drop_user`/`grant_role`/`revoke_role`/`set_superuser` are
-/// unused by these tests and just succeed trivially.
+/// unused by these tests; unexpected role calls fail explicitly.
 struct FailingCreateUserPort {
     message: String,
     kind: PortErrorKind,
@@ -608,20 +600,16 @@ impl UserAdminPort for FailingCreateUserPort {
         _roles: Vec<String>,
         _database: Option<String>,
     ) -> Result<[u8; 16], PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
         Ok(false)
     }
     async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Ok(())
+        Err(PortError::other("unexpected grant_role call"))
     }
     async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Ok(())
+        Err(PortError::other("unexpected revoke_role call"))
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
         Ok(())
@@ -766,6 +754,11 @@ impl PrincipalResolver for KnownNames {
     fn resolve(&self, _id: u64) -> Option<PrincipalInfo> {
         None // not used by these tests — only resolve_by_name matters
     }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        self.list()
+            .into_iter()
+            .find(|principal| principal.name == name)
+    }
     fn list(&self) -> Vec<PrincipalInfo> {
         self.0
             .iter()
@@ -785,6 +778,11 @@ struct OneUser(u64);
 impl PrincipalResolver for OneUser {
     fn resolve(&self, id: u64) -> Option<PrincipalInfo> {
         self.list().into_iter().find(|p| p.principal64 == id)
+    }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        self.list()
+            .into_iter()
+            .find(|principal| principal.name == name)
     }
     fn list(&self) -> Vec<PrincipalInfo> {
         vec![PrincipalInfo {

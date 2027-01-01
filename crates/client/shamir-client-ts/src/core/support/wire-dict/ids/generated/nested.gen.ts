@@ -586,6 +586,7 @@ export const SLICE_STRUCTS = Object.freeze({
     deny: false,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'count', type: 'u32', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
     ]),
   }),
   'ChangePasswordSecrets': Object.freeze({

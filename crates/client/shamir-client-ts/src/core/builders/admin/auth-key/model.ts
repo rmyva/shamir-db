@@ -87,18 +87,26 @@ export type AuthKeyAdminOp =
 
 export interface AuthKeysListed {
   keys: AuthKeyView[];
+  /** Stored account name; null when the server does not provide it. */
+  user: string | null;
 }
 
 export interface AuthKeyEnrollmentChallenge {
   challenge_id: string;
   nonce: Uint8Array;
   expires_at_ns: bigint;
+  /** Stored account name; null when the server does not provide it. */
+  user: string | null;
 }
 
 export interface AuthKeyAdded {
   key: AuthKeyView;
+  /** Stored account name; null when the server does not provide it. */
+  user: string | null;
 }
 
 export interface AuthKeyRevoked {
   kid: string;
+  /** Stored account name; null when the server does not provide it. */
+  user: string | null;
 }

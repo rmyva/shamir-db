@@ -313,7 +313,7 @@ const next = await client.fetchNext(first.cursor_id, 500); // свой разм�
 await client.cancelCursor(first.cursor_id);
 ```
 
-Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
+Курсор отдаёт все строки запроса. Запрос с `limit()`, `offset()`, `page()` или `after()` отклоняется до отправки; чтобы остановиться раньше, выйдите из цикла или вызовите `cancelCursor`. Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
 
 ## Подписки
 

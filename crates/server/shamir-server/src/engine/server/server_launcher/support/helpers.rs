@@ -287,15 +287,53 @@ pub(super) fn log_bootstrap_outcome(name: &str, outcome: &BootstrapOutcome) {
         BootstrapOutcome::AlreadyExists => {
             tracing::debug!(user = %name, "bootstrap: user already exists");
         }
-        BootstrapOutcome::SuperuserExists { names } => {
+        BootstrapOutcome::NoSuperuser {
+            existing_name,
+            login_form,
+        } => {
+            if *login_form {
+                tracing::warn!(
+                    user = %name,
+                    existing_user = %existing_name,
+                    "bootstrap: no account was created because this user exists, but is not a \
+                     superuser and no superuser exists. Start once with --bootstrap-user and \
+                     a different name, then drop this half-created account or give it a new \
+                     password before promoting it with `user superuser NAME on`."
+                );
+            } else {
+                tracing::warn!(
+                    user = %name,
+                    existing_user = %existing_name,
+                    "bootstrap: no account was created because an existing user has a stored \
+                     name that login cannot use. It was left untouched; choose a different \
+                     bootstrap name and recover or promote a login-form account."
+                );
+            }
+        }
+        BootstrapOutcome::DisabledNameExists { existing_name } => {
+            tracing::warn!(
+                user = %name,
+                imported_user = %existing_name,
+                "bootstrap: no account was created because this name belongs to a disabled \
+                 imported identity. It cannot log in or be promoted; choose another name. The \
+                 listed disabled imports are not usable administrators."
+            );
+        }
+        BootstrapOutcome::SuperuserExists {
+            names,
+            disabled_names,
+            non_login_names,
+        } => {
             tracing::warn!(
                 user = %name,
                 superusers = %names.join(", "),
-                "bootstrap: no account was created, this data directory already has a \
-                 superuser. Log in as one of the listed superusers and create further ones \
-                 over that session; start with --bootstrap-user <listed name> or \
-                 --skip-bootstrap to silence this (restored accounts first need \
-                 `release-quarantine`)",
+                disabled_imports = %disabled_names.join(", "),
+                non_login_superusers = %non_login_names.join(", "),
+                "bootstrap: no account was created; existing superusers and disabled imports are \
+                 listed by name for operator review. A legacy superuser with a stored name \
+                 outside login form cannot log in or be recovered; recovery does not rename \
+                 accounts, and bootstrap cannot repair or silence it. Use a login-form account \
+                 for promotion or recovery."
             );
         }
         BootstrapOutcome::Created { token: None, .. } => {

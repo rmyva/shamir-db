@@ -156,7 +156,8 @@ pub(super) fn sessions() -> Vec<Answer> {
             "dbresponse-sessions-ended",
             r#"{
                 "kind": "sessions_ended",
-                "count": 2
+                "count": 2,
+                "user": null
             }"#,
         ),
         shared(
@@ -196,7 +197,8 @@ pub(super) fn sessions() -> Vec<Answer> {
                         "revoked_at_ns": 9999,
                         "credential_version": 4
                     }
-                ]
+                ],
+                "user": null
             }"#,
         ),
         shared(
@@ -205,7 +207,8 @@ pub(super) fn sessions() -> Vec<Answer> {
                 "kind": "auth_key_enrollment_challenge",
                 "challenge_id": "ch-1",
                 "nonce": {"$bin": "BwgJ"},
-                "expires_at_ns": 5000
+                "expires_at_ns": 5000,
+                "user": null
             }"#,
         ),
         shared(
@@ -221,14 +224,16 @@ pub(super) fn sessions() -> Vec<Answer> {
                     "created_at_ns": 1000,
                     "revoked_at_ns": null,
                     "credential_version": 4
-                }
+                },
+                "user": null
             }"#,
         ),
         shared(
             "dbresponse-auth-key-revoked",
             r#"{
                 "kind": "auth_key_revoked",
-                "kid": "k-1"
+                "kid": "k-1",
+                "user": null
             }"#,
         ),
         shared(

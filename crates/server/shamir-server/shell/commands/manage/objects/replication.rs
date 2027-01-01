@@ -35,7 +35,7 @@ pub(in crate::shell) enum ReplicationCli {
         #[arg(long, default_value_t = 100, value_name = "N")]
         limit: u32,
     },
-    /// Create a profile from a document of streams.
+    /// Create a profile from a document of streams; it replaces none.
     ProfileCreate {
         name: String,
         #[arg(long, value_name = "PATH")]
@@ -48,6 +48,7 @@ pub(in crate::shell) enum ReplicationCli {
         #[arg(long)]
         yes: bool,
     },
+    /// Create a publication; it replaces none.
     PublicationCreate {
         name: String,
         /// `DB`, `DB/REPO` or `DB/REPO/TABLE`; repeat for several.
@@ -250,7 +251,10 @@ impl ReplicationCli {
                 )
             }
             Self::PublicationDrop { name, yes } => {
-                let loss = format!("the publication {name}; its subscribers stop receiving");
+                let loss = format!(
+                    "the publication {name}; running replicas keep receiving, their access ends \
+                     with `user replicator NAME off` or without `r` on the repository"
+                );
                 let op = ddl::drop_publication(name)
                     .hmac(String::new())
                     .build()

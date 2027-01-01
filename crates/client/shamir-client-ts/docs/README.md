@@ -991,6 +991,9 @@ for await (const row of cursor) {
 }
 ```
 
+The cursor gives all rows of the query. A query with `limit()`, `offset()`, `page()`
+or `after()` is refused before anything is sent; leave the loop to stop earlier.
+
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
 
@@ -1264,8 +1267,11 @@ builders are available standalone (and on `admin`) as `listAuthKeys`,
 `beginAuthKeyEnrollment`, `addAuthKey`, `revokeAuthKey`, plus
 `buildAuthKeyEnrollmentTranscript` (also the client method
 `authKeyEnrollmentTranscript`). Types: `AuthKeyView`,
-`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, `AuthKeyRevoked`;
-request/option types `ListAuthKeysOp`, `BeginAuthKeyEnrollmentOp`,
+`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, and
+`AuthKeyRevoked`; each reply has `user: string | null`, the stored account name
+when supplied (slot 1, or slot 3 for the challenge). Missing slots in older
+replies decode as `null`.
+Request/option types `ListAuthKeysOp`, `BeginAuthKeyEnrollmentOp`,
 `AddAuthKeyOp`, `RevokeAuthKeyOp`, `AuthKeyListOptions`,
 `AuthKeyEnrollmentOptions`, `AuthKeyAddOptions`, `AuthKeyRevokeOptions`;
 constants `MAX_AUTH_KEY_LABEL_BYTES`, `MAX_AUTH_KEY_KID_BYTES`,

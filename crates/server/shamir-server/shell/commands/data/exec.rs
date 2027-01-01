@@ -155,6 +155,10 @@ async fn scan(sdk: &Client, db: &str, doc: &BatchDoc, page_size: u32) -> Result<
     let [OpDoc::Query(query)] = doc.ops.as_slice() else {
         return Err(ShellError::Usage);
     };
+    // The cursor makes the pages itself.
+    if query.has_page() {
+        return Err(ShellError::Usage);
+    }
     let mut stream = sdk
         .open_cursor_named(db, page_size, |names| query.build(names))
         .await

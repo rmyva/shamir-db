@@ -243,6 +243,11 @@ mod opt_record_id_base58 {
 }
 
 impl Pagination {
+    /// Why a cursor takes only a query with [`Pagination::None`]. The server
+    /// refuses every other one, and the clients refuse it before with this text.
+    pub const REFUSED_ON_A_CURSOR: &str =
+        "a cursor gives all rows, page by page: its query has no limit, offset, page or after";
+
     /// Resolve to (skip, take) pair.
     ///
     /// For [`Pagination::After`] this returns `(0, limit)` — seek semantics

@@ -360,13 +360,35 @@ writes**.
   with the presented key). If the leader's key really changed, confirm the new
   one out of band, set it in `upstream_pins` and restart the follower.
 * **Publications do not limit what is served.** A Pull is authorized by the
-  `replicator` role (or superuser) plus `Read` on the repository; the leader
-  does not consult publications when serving. A publication names a scope
+  `replicator` flag of the account (or superuser) plus `Read` on the repository;
+  the leader does not consult publications when serving. To cut a replica off,
+  take the flag away (`setReplicator`, `user replicator NAME off` in the shell)
+  or its `r` on the repository. A publication names a scope
   for seed validation (`Resume` checks the receipt's `(db, repo)` against
   the advertised publication) and for advertisement. Deleting a publication
   stops no replica at once: a follower without a seed keeps pulling
   regardless, and a seeded one notices only when those validation checks
   next run. Do not treat a publication as an access filter.
+* **A name keeps its content.** `create_publication` and
+  `create_replication_profile` replace nothing. If the name exists with the same
+  list, the request succeeds and changes nothing, so it can be sent again after a
+  lost reply. If it exists with another list, the request is refused with
+  `exists`; the same entries in another order are another list. To change a
+  publication, drop it and create it again. To give a subscription other rules,
+  create a profile under a new name and choose it with `set_profile`; its Pull
+  destinations have to be the same. A subscription over a seeded repository
+  refuses `set_profile` with `seed_wrong_scope`: it keeps its profile.
+* **Do not drop a profile that a subscription uses.** The server does not refuse
+  it. If you create the profile again, give it the same Pull destinations. With
+  others the running follower goes on, but after the next restart of the server
+  the subscription does not start: it stays `active` and receives nothing.
+  `status_message` then begins with `start failed:` and names the reason, and the
+  server tries again every 10 seconds. A profile with the old Pull destinations
+  repairs it, and the message goes away. When a start is deferred (for example,
+  by a valid lease or a catalogue flush failure), `status_message` records the
+  current `start deferred:` reason and clears it once the subscription starts.
+  A note from an older binding generation cannot overwrite or clear the current
+  binding's status.
 * **Field names travel with the events.** Record values are keyed by the
   leader's interner ids; each event carries the name of every id its records
   use, and the follower rewrites them into its own dictionary. An event that

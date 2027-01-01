@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_query_builder::query::Query;
-use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{Pagination, QueryRecord, QueryResult};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse, WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
@@ -259,6 +259,36 @@ async fn smaller_page_retry_after_refusal_does_not_skip_rows() {
     ));
     assert!(stream.next().await.is_none());
     server.await.expect("server task");
+}
+
+/// Red before (#2839): the request left with the page, and the server dropped it.
+#[tokio::test]
+async fn a_query_with_a_page_of_its_own_is_refused_before_it_is_sent() {
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
+    let mut stream = client.stream_cursor(
+        "db",
+        Query::from("items").limit(3).unwrap_build(),
+        2,
+        vec![shamir_query_types::read::ScopeTable {
+            repo: "db".into(),
+            incarnation: vec![0u8; 16],
+        }],
+    );
+    let refused = tokio::select! {
+        frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT) => {
+            panic!("a request left: {frame:?}")
+        }
+        item = stream.next() => item,
+    };
+    assert!(
+        matches!(&refused, Some(Err(ClientError::NotSent(text)))
+            if text == Pagination::REFUSED_ON_A_CURSOR),
+        "{refused:?}"
+    );
+    assert!(stream.next().await.is_none(), "the stream has ended");
+    stream.close().await.expect("nothing to close");
 }
 
 /// B22: a consumer that stops waiting for `next()` while the opening
