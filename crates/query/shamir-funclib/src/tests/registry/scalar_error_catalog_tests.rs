@@ -28,6 +28,7 @@ fn rv_funclib_24c30e50_builtin_catalog_covers_all_observed_codes() {
         "parse",
         "scalar_task_failed",
         "not_indexable",
+        "server_busy",
     ];
     assert_eq!(SCALAR_ERROR_CODES, codes);
     for code in codes {

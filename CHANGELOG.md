@@ -236,6 +236,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Built-in `argon2id`: async calls now take one of the 16 places before entering the blocking pool, wait no longer than the call's time limit, and refuse with `server_busy` when no place is free; the scalar path checks for a place before `block_in_place` and returns `server_busy` when full (#2890).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

@@ -44,6 +44,7 @@ pub const SCALAR_ERROR_CODES: &[&str] = &[
     "parse",
     "scalar_task_failed",
     "not_indexable",
+    "server_busy",
 ];
 
 /// Machine-readable scalar-error. Carries a stable `code`; the frontend maps the

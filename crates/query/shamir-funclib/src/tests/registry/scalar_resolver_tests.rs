@@ -1,8 +1,9 @@
 //! Regression tests for `scalar_resolver` (P0 review cards 18A4B82E,
 //! 4936C6ED, C8BC39BC).
 
+use crate::functions::crypto::{try_acquire_argon2id_permit, ARGON2ID_CONCURRENCY_CAP};
 use crate::registry::{v_int, v_str, FnEntry, ScalarResult};
-use crate::scalar_resolver::{ScalarResolver, UserScalarLayer};
+use crate::scalar_resolver::{offload_dispatch_entries, ScalarResolver, UserScalarLayer};
 use shamir_types::types::value::QueryValue;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -204,4 +205,54 @@ fn rv_funclib_4936c6ed_resolver_get_returns_registered_identity() {
     assert_eq!((shadow.f)(&[]).unwrap(), v_int(41));
     let plain = ScalarResolver::new(std::sync::Arc::new(UserScalarLayer::new()));
     assert!(plain.get("math/abs").is_some(), "builtin reachable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn call_offloaded_builtin_argon2id_returns_server_busy_when_gate_is_full() {
+    let cap = ARGON2ID_CONCURRENCY_CAP as usize;
+    let mut held = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        held.push(try_acquire_argon2id_permit().expect("place available up to cap"));
+    }
+
+    let before = offload_dispatch_entries();
+    let err = ScalarResolver::builtins_only()
+        .call_offloaded(
+            "crypto/argon2id",
+            &[
+                QueryValue::Bin(b"pw".to_vec()),
+                QueryValue::Bin(b"0123456789abcdef".to_vec()),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "server_busy");
+    assert_eq!(
+        offload_dispatch_entries(),
+        before,
+        "busy refusal must happen before block_in_place"
+    );
+
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn call_offloaded_builtin_argon2id_checks_arity_before_gate() {
+    let cap = ARGON2ID_CONCURRENCY_CAP as usize;
+    let mut held = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        held.push(try_acquire_argon2id_permit().expect("place available up to cap"));
+    }
+
+    let before = offload_dispatch_entries();
+    let err = ScalarResolver::builtins_only()
+        .call_offloaded("crypto/argon2id", &[QueryValue::Bin(b"pw".to_vec())])
+        .unwrap_err();
+    assert_eq!(err.code, "arity");
+    assert_eq!(
+        offload_dispatch_entries(),
+        before,
+        "arity refusal must happen before block_in_place"
+    );
+
+    drop(held);
 }

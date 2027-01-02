@@ -26,30 +26,32 @@
 //!
 //! # `argon2id` aggregate concurrency cap (audit §2b)
 //!
-//! `argon2id()` is guest/query-reachable: any user or WASM guest function can
-//! call it from a filter/validator/computed-default expression. Without an
-//! aggregate cap on the *number* of concurrent invocations, a low-privileged
+//! `argon2id()` is reachable as a query scalar (read filters, writes,
+//! aggregates) via `ScalarResolver::call_offloaded` and from catalogue-free
+//! embedder calls to `Argon2idFunction`. Without an aggregate cap on the
+//! *number* of concurrent invocations, a low-privileged
 //! caller can exhaust server memory by issuing many parallel `argon2id()`
 //! calls (each up to [`A2_MAX_MEMORY_KB`]). The process-wide
-//! [`ARGON2ID_CONCURRENCY_GATE`] (a counting semaphore, capacity
+//! [`ARGON2ID_CONCURRENCY_GATE`] (a Tokio semaphore, capacity
 //! [`ARGON2ID_CONCURRENCY_CAP`]) bounds the in-flight `hash_password_into`
-//! calls across ALL connections/queries. See the note on [`argon2id_fn`] for
-//! the inline-dispatch tension this gate cannot resolve on its own.
+//! calls across ALL connections/queries: async callers acquire a place before
+//! offloading, while the scalar path uses `try_acquire` and refuses with
+//! [`ARGON2ID_BUSY_CODE`] (`"server_busy"`) when full.
 
 pub use crate::scalar_resolver::{ARGON2_INLINE_ON_RUNTIME, ARGON2_INLINE_WARNING_EMITTED};
 
-use crate::registry::{arg_bytes, arg_i64, v_bool, v_bytes, FnEntry, ScalarError, ScalarRegistry};
+use crate::registry::{
+    arg_bytes, arg_i64, v_bool, v_bytes, FnEntry, ScalarError, ScalarRegistry, ScalarResult,
+};
 use argon2::{Algorithm, Argon2, Params as Argon2Params, Version};
 use hmac::{KeyInit, Mac, SimpleHmac};
 use sha2::{Digest, Sha256, Sha512};
 use sha3::Sha3_256;
 use shamir_types::types::value::QueryValue;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-// Test-only observation field in `CountingSemaphore` (cfg(test) builds).
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // Argon2id parameter defaults (OWASP interactive-login profile) and upper
 // bounds (resource-exhaustion guard on untrusted input). Mirrors the engine's
@@ -74,12 +76,12 @@ const A2_MAX_LENGTH: u32 = 256;
 /// (audit §2b).
 ///
 /// Bounds the number of `argon2id()` calls executing their `hash_password_into`
-/// work *concurrently* across ALL connections/queries/guest functions. Chosen
+/// work *concurrently* across all queries and embedder calls. Chosen
 /// **lower** than the default 64 permits of the server-side password-derivation
 /// gate (`shamir-connect`'s `Argon2Semaphore`, configurable as
 /// `argon2_concurrent_max`, taken only for privileged SCRAM user creation; an
 /// ordinary login derives no server-side key and takes no permit) because this
-/// path is reachable from arbitrary queries and guest functions, not only from
+/// path is reachable from query scalars and embedder calls, not only from
 /// privileged account creation, with a per-call memory of up to
 /// [`A2_MAX_MEMORY_KB`]:
 /// - At the OWASP interactive default (19 MiB/call): 16 × 19 MiB ≈ 304 MiB.
@@ -101,165 +103,37 @@ pub(crate) static A2_PEAK_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 /// `pub(crate)` so the regression test can reset it between runs.
 pub(crate) static A2_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 
-/// Process-wide counting semaphore gating `argon2id()`'s expensive KDF work.
+/// Wire busy code returned when the process-wide `argon2id` concurrency gate
+/// has no available place on the non-blocking scalar path.
+pub const ARGON2ID_BUSY_CODE: &str = "server_busy";
+
+/// Process-wide Tokio semaphore gating `argon2id()`'s expensive KDF work.
 ///
-/// Mirrors `shamir_connect::server::argon2_semaphore::Argon2Semaphore`'s design
-/// (atomics + condvar, blocking acquire) but lives here in `shamir-funclib` to
-/// avoid introducing a new inter-crate dependency edge (`shamir-funclib` does
-/// not depend on `shamir-connect`, and the semaphore needs no crate-external
-/// types). Held in a [`LazyLock`] process-global so it is shared across every
-/// `ScalarRegistry` instance and every query engine without threading state
-/// through `FnEntry` (which is a pure `fn(&[QueryValue]) -> ScalarResult`
-/// contract with no side-channel for shared limiters).
-///
-/// **Runtime contract:** the engine's scalar dispatcher hands off the worker
-/// for argon2-named calls, including gate waits, on multi-thread Tokio runtimes;
-/// the call remains on the current thread, not the blocking pool. Do not call
-/// from a LocalSet driven by Runtime::block_on or Handle::block_on on a
-/// multi-thread runtime. On a current-thread runtime it runs inline, potentially stalling the worker, and
-/// records a counter and a once-per-process warning. Plain synchronous calls
-/// run inline without warning. The cap bounds aggregate Argon2 memory in all
-/// cases.
-static ARGON2ID_CONCURRENCY_GATE: LazyLock<CountingSemaphore> =
-    LazyLock::new(|| CountingSemaphore::with_capacity(ARGON2ID_CONCURRENCY_CAP));
+/// Held in a [`LazyLock`] process-global so it is shared across every
+/// `ScalarRegistry` instance and every query engine. Async callers acquire a
+/// place before offloading; the scalar path uses `try_acquire` and refuses
+/// with [`ARGON2ID_BUSY_CODE`] when full.
+static ARGON2ID_CONCURRENCY_GATE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(ARGON2ID_CONCURRENCY_CAP as usize)));
 
-/// Minimal counting semaphore (atomics + condvar), mirroring `shamir-connect`'s
-/// `Argon2Semaphore` so the two paths stay consistent. Kept private — the only
-/// consumer is [`ARGON2ID_CONCURRENCY_GATE`].
-pub(crate) struct CountingSemaphore {
-    available: AtomicI64,
-    notify: (Mutex<()>, Condvar),
-    /// Test-only observation (RV-WASM-HOST-D2732518): set by `release` to
-    /// whether the notify mutex was STILL held by the releasing thread
-    /// after `notify_one` (recorded via `try_lock()` yielding `WouldBlock`
-    /// on the mutex that same thread holds). Never gates production
-    /// behaviour; exists so the regression test can observe the actual
-    /// release path deterministically instead of racing a scheduler.
-    #[cfg(test)]
-    released_with_notify_lock_held: AtomicBool,
-    // Per-instance observer; only the isolated test gate installs a sender.
-    #[cfg(test)]
-    waiting_observer: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
-    #[cfg(test)]
-    poisoned_waits: AtomicU32,
+/// RAII permit for one place in [`ARGON2ID_CONCURRENCY_GATE`]; released on drop.
+pub struct Argon2idPermit {
+    _permit: OwnedSemaphorePermit,
 }
 
-impl CountingSemaphore {
-    pub(crate) fn with_capacity(capacity: u32) -> Self {
-        Self {
-            available: AtomicI64::new(capacity as i64),
-            notify: (Mutex::new(()), Condvar::new()),
-            #[cfg(test)]
-            released_with_notify_lock_held: AtomicBool::new(false),
-            #[cfg(test)]
-            waiting_observer: Mutex::new(None),
-            #[cfg(test)]
-            poisoned_waits: AtomicU32::new(0),
-        }
-    }
-
-    /// Block until a permit is available, then take one. Mirrors
-    /// `Argon2Semaphore::acquire` (indefinite blocking wait).
-    fn acquire(&self) {
-        // Fast path: uncontended single CAS.
-        if try_take(&self.available) {
-            return;
-        }
-        // Contended path: park on the condvar until a release wakes us.
-        let (lock, cvar) = &self.notify;
-        let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        while !try_take(&self.available) {
-            // The observer fires under the notification lock, immediately before
-            // wait atomically registers and unlocks it. It never blocks the waiter.
-            #[cfg(test)]
-            if let Some(sender) = self
-                .waiting_observer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                let _ = sender.send(true);
-            }
-            guard = cvar.wait(guard).unwrap_or_else(|poison| {
-                #[cfg(test)]
-                self.poisoned_waits.fetch_add(1, Ordering::Relaxed);
-                poison.into_inner()
-            });
-        }
-    }
-
-    fn release(&self) {
-        self.available.fetch_add(1, Ordering::Release);
-        // Hold the notify mutex across notify_one: a waiter holds this same
-        // mutex from its predicate check until it is registered on the
-        // condvar inside `wait`, so it cannot miss the wakeup.
-        let (lock, cvar) = &self.notify;
-        let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        cvar.notify_one();
-        // Test observation only (kept separate from the release algorithm
-        // above): while we still hold the mutex, a try_lock must fail —
-        // recording that the wakeup was issued under the lock. Reverting
-        // ONLY the guard acquisition above (keeping this record) makes the
-        // flag read `false` and the regression test fail. The temporary
-        // guard, if any, drops at once; it never blocks.
-        #[cfg(test)]
-        {
-            let held = matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-            self.released_with_notify_lock_held
-                .store(held, Ordering::Relaxed);
-        }
-    }
+/// Non-blocking acquire of one place in [`ARGON2ID_CONCURRENCY_GATE`].
+pub fn try_acquire_argon2id_permit() -> Option<Argon2idPermit> {
+    Arc::clone(&ARGON2ID_CONCURRENCY_GATE)
+        .try_acquire_owned()
+        .ok()
+        .map(|_permit| Argon2idPermit { _permit })
 }
 
-#[cfg(test)]
-impl CountingSemaphore {
-    pub(crate) fn test_acquire(&self) {
-        self.acquire();
-    }
-    pub(crate) fn test_release(&self) {
-        self.release();
-    }
-    /// Test-only getter for the [`CountingSemaphore::release`] observation
-    /// flag: did the most recent release notify while still holding the
-    /// notify mutex?
-    pub(crate) fn test_released_with_notify_lock_held(&self) -> bool {
-        self.released_with_notify_lock_held.load(Ordering::Relaxed)
-    }
-    pub(crate) fn test_available(&self) -> i64 {
-        self.available.load(Ordering::Relaxed)
-    }
-}
-
-/// Decrement `available` by one if it is positive. Returns `true` if a permit
-/// was taken. Used by both the fast and contended paths of [`CountingSemaphore::acquire`].
-fn try_take(available: &AtomicI64) -> bool {
-    available
-        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |v| {
-            if v > 0 {
-                Some(v - 1)
-            } else {
-                None
-            }
-        })
-        .is_ok()
-}
-
-/// RAII permit — releases on drop. Held across `hash_password_into` only.
-/// Construction blocks in [`CountingSemaphore::acquire`] until a permit is
-/// available; [`Drop`] releases it.
-struct SemaphorePermit<'a>(&'a CountingSemaphore);
-
-impl<'a> SemaphorePermit<'a> {
-    /// Block until a permit is acquired from `sem`.
-    fn acquire(sem: &'a CountingSemaphore) -> Self {
-        sem.acquire();
-        Self(sem)
-    }
-}
-
-impl Drop for SemaphorePermit<'_> {
-    fn drop(&mut self) {
-        self.0.release();
+/// Async acquire of one place in [`ARGON2ID_CONCURRENCY_GATE`].
+pub async fn acquire_argon2id_permit() -> Argon2idPermit {
+    match Arc::clone(&ARGON2ID_CONCURRENCY_GATE).acquire_owned().await {
+        Ok(_permit) => Argon2idPermit { _permit },
+        Err(_) => unreachable!(),
     }
 }
 
@@ -280,17 +154,6 @@ impl Drop for InFlight<'_> {
     }
 }
 
-fn with_argon2_permit<T>(
-    gate: &CountingSemaphore,
-    current: &AtomicU32,
-    peak: &AtomicU32,
-    work: impl FnOnce() -> T,
-) -> T {
-    let _permit = SemaphorePermit::acquire(gate);
-    let _in_flight = InFlight::enter(current, peak);
-    work()
-}
-
 #[cfg(test)]
 #[path = "tests/argon2_gate_tests.rs"]
 mod argon2_gate_tests;
@@ -305,10 +168,14 @@ fn opt_u32(a: &[QueryValue], i: usize, default: u32) -> Result<u32, ScalarError>
     u32::try_from(n).map_err(|_| ScalarError::builtin("out_of_range"))
 }
 
-/// `argon2id(password, salt, [memory_kb, time, parallelism, length]) -> Bin`.
-fn argon2id_fn(a: &[QueryValue]) -> Result<QueryValue, ScalarError> {
-    let password = arg_bytes(a, 0)?;
-    let salt = arg_bytes(a, 1)?;
+struct Argon2idSpec {
+    params: Argon2Params,
+    length: usize,
+}
+
+fn parse_argon2id_args(a: &[QueryValue]) -> Result<Argon2idSpec, ScalarError> {
+    let _password = arg_bytes(a, 0)?;
+    let _salt = arg_bytes(a, 1)?;
     let memory_kb = opt_u32(a, 2, A2_DEFAULT_MEMORY_KB)?;
     let time = opt_u32(a, 3, A2_DEFAULT_TIME)?;
     let parallelism = opt_u32(a, 4, A2_DEFAULT_PARALLELISM)?;
@@ -322,27 +189,45 @@ fn argon2id_fn(a: &[QueryValue]) -> Result<QueryValue, ScalarError> {
         return Err(ScalarError::builtin("out_of_range"));
     }
 
-    let cfg = Argon2Params::new(memory_kb, time, parallelism, Some(length))
+    let params = Argon2Params::new(memory_kb, time, parallelism, Some(length))
         .map_err(|_| ScalarError::builtin("bad_params"))?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, cfg);
-    let mut out = vec![0u8; length];
-    // Gate the expensive KDF work behind the process-wide concurrency cap
-    // (audit §2b). The permit is held ONLY across `hash_password_into` —
-    // argument parsing/validation above runs unthrottled, so a bad-params
-    // call does not consume a permit. Blocking-acquire is safe w.r.t. the
-    // KDF's determinism: the semaphore affects *scheduling* only, never the
-    // (password, salt, params) → digest mapping.
-    with_argon2_permit(
-        &ARGON2ID_CONCURRENCY_GATE,
-        &A2_IN_FLIGHT,
-        &A2_PEAK_IN_FLIGHT,
-        || {
-            argon
-                .hash_password_into(password, salt, &mut out)
-                .map_err(|_| ScalarError::builtin("compute"))
-        },
-    )?;
+    Ok(Argon2idSpec { params, length })
+}
+
+fn run_argon2id(a: &[QueryValue], spec: Argon2idSpec) -> ScalarResult {
+    let password = arg_bytes(a, 0)?;
+    let salt = arg_bytes(a, 1)?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, spec.params);
+    let mut out = vec![0u8; spec.length];
+    let _in_flight = InFlight::enter(&A2_IN_FLIGHT, &A2_PEAK_IN_FLIGHT);
+    argon
+        .hash_password_into(password, salt, &mut out)
+        .map_err(|_| ScalarError::builtin("compute"))?;
     Ok(v_bytes(out))
+}
+
+fn run_argon2id_with_spec(
+    a: &[QueryValue],
+    spec: Argon2idSpec,
+    _permit: Argon2idPermit,
+) -> ScalarResult {
+    run_argon2id(a, spec)
+}
+
+/// Run `argon2id` while holding an already-acquired [`Argon2idPermit`] until
+/// computation finishes.
+pub fn argon2id_with_permit(a: &[QueryValue], _permit: Argon2idPermit) -> ScalarResult {
+    let spec = parse_argon2id_args(a)?;
+    run_argon2id_with_spec(a, spec, _permit)
+}
+
+/// `argon2id(password, salt, [memory_kb, time, parallelism, length]) -> Bin`.
+fn argon2id_fn(a: &[QueryValue]) -> ScalarResult {
+    let spec = parse_argon2id_args(a)?;
+    let Some(permit) = try_acquire_argon2id_permit() else {
+        return Err(ScalarError::builtin(ARGON2ID_BUSY_CODE));
+    };
+    run_argon2id_with_spec(a, spec, permit)
 }
 
 /// Register the `/crypto` functions.

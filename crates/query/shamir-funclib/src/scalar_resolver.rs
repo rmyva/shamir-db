@@ -14,6 +14,9 @@ use scc::hash_map::Entry;
 use scc::HashMap as SccHashMap;
 use shamir_collections::THasher;
 
+use crate::functions::crypto::{
+    argon2id_with_permit, try_acquire_argon2id_permit, ARGON2ID_BUSY_CODE,
+};
 use crate::registry::{FnEntry, ScalarError, ScalarResult};
 use shamir_types::types::value::QueryValue;
 
@@ -21,6 +24,14 @@ use shamir_types::types::value::QueryValue;
 pub static ARGON2_INLINE_ON_RUNTIME: AtomicU64 = AtomicU64::new(0);
 /// Whether the process-wide warning for inline runtime execution has been issued.
 pub static ARGON2_INLINE_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static OFFLOAD_DISPATCH_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn offload_dispatch_entries() -> u64 {
+    OFFLOAD_DISPATCH_ENTRIES.load(Ordering::Relaxed)
+}
 
 // -----------------------------------------------------------------
 // UserScalarLayer — the per-DB user-registered scalar table.
@@ -135,37 +146,47 @@ impl ScalarResolver {
         )
     }
 
+    fn argon2_builtin_entry(&self, name: &str) -> Option<FnEntry> {
+        if name != "crypto/argon2id" && name != "argon2id" {
+            return None;
+        }
+        let builtin = self.builtin.get(name)?.clone();
+        if let Some(user) = self.user.get(name) {
+            if !Arc::ptr_eq(&user.f, &builtin.f) {
+                return None;
+            }
+        }
+        Some(builtin)
+    }
+
     /// Dispatch argon2-named scalars with a Tokio worker handoff on multi-thread
     /// runtimes, including user shadows. The call runs on the current thread,
-    /// not the blocking pool. Do not call from a LocalSet driven by
-    /// Runtime::block_on or Handle::block_on on a multi-thread runtime: its
-    /// local tasks cannot be handed off. Other scalars run inline. Current-thread
-    /// runtimes run inline with a once-per-process warning and counter; calls
-    /// outside a runtime run inline without either.
+    /// not the blocking pool. For the built-in `argon2id`, a place in the
+    /// process-wide concurrency gate is acquired via `try_acquire` before
+    /// offloading and refused with `server_busy` when full. Do not call from a
+    /// LocalSet driven by Runtime::block_on or Handle::block_on on a
+    /// multi-thread runtime: its local tasks cannot be handed off. Other scalars
+    /// run inline. Current-thread runtimes run inline with a once-per-process
+    /// warning and counter; calls outside a runtime run inline without either.
     pub fn call_offloaded(&self, name: &str, args: &[QueryValue]) -> ScalarResult {
+        if let Some(entry) = self.argon2_builtin_entry(name) {
+            if args.len() < entry.min_args {
+                return Err(ScalarError::builtin("arity"));
+            }
+            if let Some(max) = entry.max_args {
+                if args.len() > max {
+                    return Err(ScalarError::builtin("arity"));
+                }
+            }
+            let Some(permit) = try_acquire_argon2id_permit() else {
+                return Err(ScalarError::builtin(ARGON2ID_BUSY_CODE));
+            };
+            return dispatch_offloaded(|| argon2id_with_permit(args, permit));
+        }
         if name != "crypto/argon2id" && name != "argon2id" {
             return self.call(name, args);
         }
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                // A panicking scalar becomes an error; its captured state is the
-                // closure's own concern (AssertUnwindSafe only contains the unwind).
-                tokio::task::block_in_place(|| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call(name, args)))
-                })
-                .map_err(|_| ScalarError::builtin("scalar_task_failed"))?
-            }
-            Ok(_) => {
-                ARGON2_INLINE_ON_RUNTIME.fetch_add(1, Ordering::Relaxed);
-                if !ARGON2_INLINE_WARNING_EMITTED.swap(true, Ordering::Relaxed) {
-                    log::warn!(
-                        "argon2 scalar runs inline and may stall the current-thread runtime worker"
-                    );
-                }
-                self.call(name, args)
-            }
-            Err(_) => self.call(name, args),
-        }
+        dispatch_offloaded(|| self.call(name, args))
     }
 
     /// Call a resolved entry only when it is trusted for functional indexing.
@@ -185,6 +206,31 @@ impl ScalarResolver {
             return Some(e);
         }
         self.builtin.get(name).cloned()
+    }
+}
+
+fn dispatch_offloaded(run: impl FnOnce() -> ScalarResult) -> ScalarResult {
+    #[cfg(test)]
+    OFFLOAD_DISPATCH_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            // A panicking scalar becomes an error; its captured state is the
+            // closure's own concern (AssertUnwindSafe only contains the unwind).
+            tokio::task::block_in_place(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            })
+            .map_err(|_| ScalarError::builtin("scalar_task_failed"))?
+        }
+        Ok(_) => {
+            ARGON2_INLINE_ON_RUNTIME.fetch_add(1, Ordering::Relaxed);
+            if !ARGON2_INLINE_WARNING_EMITTED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "argon2 scalar runs inline and may stall the current-thread runtime worker"
+                );
+            }
+            run()
+        }
+        Err(_) => run(),
     }
 }
 

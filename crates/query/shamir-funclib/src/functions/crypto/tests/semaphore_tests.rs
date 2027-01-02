@@ -1,37 +1,49 @@
-//! Regression test for audit card RV-WASM-HOST-D2732518:
-//! `CountingSemaphore::release` must hold the notify mutex across
-//! `notify_one`, so a waiter between its predicate check and condvar
-//! registration cannot miss the wakeup.
-//!
-//! Deterministic by construction: the release runs synchronously on THIS
-//! thread, and the property is observed on the actual release path — the
-//! `release` implementation records, while the guard is still live, that a
-//! `try_lock` on the notify mutex fails (WouldBlock). No second thread, no
-//! sleeps, no scheduler-timeout oracles.
-//!
-//! Mutation sensitivity: reverting ONLY the production guard acquisition
-//! in `release` (keeping the test observation) makes `try_lock` succeed —
-//! the flag records `false` and this test fails.
+//! Scalar-path tests for the `argon2id` concurrency gate.
 
-use crate::functions::crypto::core::CountingSemaphore;
+use crate::functions::crypto::core::{
+    try_acquire_argon2id_permit, ARGON2ID_BUSY_CODE, ARGON2ID_CONCURRENCY_CAP,
+};
+use crate::functions::crypto::register;
+use crate::registry::ScalarRegistry;
+use shamir_types::types::value::QueryValue;
 
 #[test]
-fn rv_wasm_host_d2732518_release_records_notify_lock_still_held_after_wakeup() {
-    let sem = CountingSemaphore::with_capacity(1);
-    sem.test_acquire();
-    assert_eq!(sem.test_available(), 0, "acquire must take the permit");
+fn scalar_argon2id_returns_server_busy_without_blocking_when_gate_is_full() {
+    let cap = ARGON2ID_CONCURRENCY_CAP as usize;
+    let mut held = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        held.push(try_acquire_argon2id_permit().expect("place available up to cap"));
+    }
 
-    // Synchronous release on this thread: observes the real release path.
-    sem.test_release();
+    let mut r = ScalarRegistry::new();
+    register(&mut r);
 
-    assert_eq!(
-        sem.test_available(),
-        1,
-        "release must return the permit to the pool"
-    );
-    assert!(
-        sem.test_released_with_notify_lock_held(),
-        "release must notify while STILL holding the notify mutex \
-         (try_lock must fail immediately after notify_one)"
-    );
+    let err = r
+        .call(
+            "argon2id",
+            &[
+                QueryValue::Bin(b"pw".to_vec()),
+                QueryValue::Bin(b"0123456789abcdef".to_vec()),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ARGON2ID_BUSY_CODE);
+    assert_eq!(err.code, "server_busy");
+
+    let bad_params_err = r
+        .call(
+            "argon2id",
+            &[
+                QueryValue::Bin(b"pw".to_vec()),
+                QueryValue::Bin(b"0123456789abcdef".to_vec()),
+                QueryValue::Int(8),
+                QueryValue::Int(1),
+                QueryValue::Int(1),
+                QueryValue::Int(9999),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(bad_params_err.code, "out_of_range");
+
+    drop(held);
 }
