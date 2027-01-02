@@ -240,12 +240,15 @@ impl SubscriptionRegistry {
         }
     }
 
-    /// Route one push to a live route. A terminal `Closed` frame retires the
-    /// route regardless of queue room (with room the frame flows through the
-    /// channel; when full it is preserved on the terminal channel), so the
-    /// reader never waits for room. A `SlowConsumer` frame retires the route
-    /// only when the queue is full — with room it is an ordinary ordered
-    /// push and the route stays live until the connection ends.
+    /// Route one push to a live route. Returns eviction info when the route
+    /// was ended here by a `Closed` frame: the route is retired regardless of
+    /// queue room (with room the frame flows through the channel; when full
+    /// it is preserved on the terminal channel — the app sees it after the
+    /// buffered events), the sender is dropped so the stream ends after the
+    /// drain instead of waiting for ever, and the shared reader never waits
+    /// for room. A `SlowConsumer` frame retires the route only when the queue is
+    /// full; with room it is an ordinary ordered push and the route stays live
+    /// until the connection ends.
     fn send_live(
         &self,
         id: u64,
@@ -274,6 +277,8 @@ impl SubscriptionRegistry {
                 }
             }
         }
+        // Closed and a full-queue SlowConsumer go to the preserved terminal
+        // path below, also for strict registrations.
         if env.push != PushKind::Closed && env.push != PushKind::SlowConsumer {
             self.send(sender, env);
             return None;
@@ -284,13 +289,19 @@ impl SubscriptionRegistry {
             // the registry's strong sender, so the stream ends right behind
             // the delivered frame (`next()` → `None`).
             Ok(()) if is_closed => None,
-            // `SlowConsumer` with room was delivered in order; the route
-            // stays live (the stream ends on connection close instead).
+            // `SlowConsumer` with room was delivered in order; the route stays
+            // live (the stream ends on connection close instead).
             Ok(()) => return None,
             // Consumer dropped: the handle is gone, nothing to preserve.
             Err(mpsc::error::TrySendError::Closed(_)) if is_closed => None,
             // `SlowConsumer` with a dropped receiver: the handle is gone.
             Err(mpsc::error::TrySendError::Closed(_)) => return None,
+            // The queue could not take the terminal frame. The frame is
+            // final: no further pushes of this subscription follow it, so
+            // instead of dropping it (the app would wait for ever on a
+            // drained queue) it is preserved on the terminal channel. This
+            // local overflow is independent of the server-side
+            // `slow_consumer` push.
             Err(mpsc::error::TrySendError::Full(env)) => Some(env),
         };
         let (dummy, _) = oneshot::channel();
@@ -298,16 +309,17 @@ impl SubscriptionRegistry {
         if let Some(env) = preserved {
             let _ = terminal.send(SubEnd::ServerClosed(env));
         }
-        // Claim the mark slot while the entry guard is still held; the
-        // preserved terminal follows any buffered channel prefix.
+        // Claim the mark slot while the entry guard is still held (same
+        // protocol as `remove_owned` without a cause).
         let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
         let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
         Some((slot, evicted))
     }
 
-    /// Route one push: to a live route or into the early buffer when the
-    /// subscription is not registered yet. `false` means a terminal could
-    /// not be kept and the connection must close rather than strand a reader.
+    /// Route one push: to the live sender, or into the early buffer when the
+    /// subscription has not registered yet. `false`: the end of a
+    /// subscription could not be kept, so the connection must be closed
+    /// instead of leaving its stream without an end.
     pub(crate) fn route(&self, env: PushEnvelope) -> bool {
         if !self.route_precheck() {
             return true;
