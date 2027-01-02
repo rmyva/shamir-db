@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::super::copy_types::{CopyError, CopyOptions, CopyPassResult};
+use super::super::copy_types::{CopiedFile, CopyError, CopyOptions, CopyPassResult};
 use super::super::manifest::BACKUP_META_FILE_NAME;
 use super::super::progress::CancelFlag;
 use super::audit_rounds::{
@@ -165,6 +165,25 @@ pub(super) fn skip_wal_entry(name: &OsStr, first_segment: Option<u64>) -> bool {
     stem.parse::<u64>().is_ok_and(|seq| seq < first_segment)
 }
 
+/// The captured first-live segment of the SYSTEM WAL must be in the copied
+/// list, exactly as the protocol requires for a repository WAL: a floor
+/// without its segment would publish a snapshot that silently lacks the
+/// journal the engine replays. Direct child `shamir_db_meta.redb.shamirwal`
+/// of the data dir, canonical `{first:08}.wal` name; the directory spelling
+/// is ASCII-case-insensitive on Windows and macOS.
+fn has_system_wal_first_segment(files: &[CopiedFile], first: u64) -> bool {
+    let expected = format!("{first:08}.wal");
+    files.iter().any(|file| {
+        let Some((dir, name)) = file.rel_path.rsplit_once('/') else {
+            return false;
+        };
+        name == expected
+            && (dir == "shamir_db_meta.redb.shamirwal"
+                || (cfg!(any(target_os = "windows", target_os = "macos"))
+                    && dir.eq_ignore_ascii_case("shamir_db_meta.redb.shamirwal")))
+    })
+}
+
 /// Data-dir pass: preserve the legacy test entry point while applying a
 /// pinned system-WAL floor in protocol passes when provided.
 pub(super) fn run_data_dir_copy_pass(
@@ -268,6 +287,19 @@ pub(super) fn run_data_dir_copy_pass(
                         return Err(CopyError::Cancelled);
                     }
                     result.files.extend(audit.files);
+                    if let WalScope::System(Some(first)) = rules.wal_scope {
+                        if !has_system_wal_first_segment(&result.files, first) {
+                            return Err(CopyError::Io {
+                                path: source_root
+                                    .join("shamir_db_meta.redb.shamirwal")
+                                    .join(format!("{first:08}.wal")),
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "captured first-live system WAL segment is missing from the copied files",
+                                ),
+                            });
+                        }
+                    }
                     return Ok(result);
                 }
                 Some(UnlistedAudit::Archive) => {

@@ -38,7 +38,7 @@ fn remaining(deadline: Instant) -> Duration {
 /// One small engine + registry pair on its own data dir (fjall locks are per
 /// directory, so the two registries never share storage).
 pub(super) async fn registry_fixture(root: &Path) -> (Arc<ShamirDb>, Arc<OnlineBackupRegistry>) {
-    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
         .await
         .expect("init engine");
     db.create_db("app").await.expect("create app");

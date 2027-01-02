@@ -51,14 +51,14 @@ use crate::sync::durability::backup::verify_manifest;
 
 const RUN_WAIT: Duration = Duration::from_secs(120);
 
-/// Durable engine fixture: persistent system store under `<root>/system`,
+/// Durable engine fixture: persistent system store under `<root>/shamir_db_meta.redb`,
 /// database `app`, file-backed repo `main` at `<root>/repos/main` with one
 /// table and two rows committed through a REAL transactional synced batch,
 /// flushed (R4 quiescent baseline), then proven nonempty via the repo's
 /// actual recovery path (`RepoWalManager::recover`) — the WAL is never
 /// invented.
 async fn durable_engine_with_wal(root: &Path) -> Arc<ShamirDb> {
-    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
         .await
         .expect("init engine");
     db.create_db("app").await.expect("create_db");

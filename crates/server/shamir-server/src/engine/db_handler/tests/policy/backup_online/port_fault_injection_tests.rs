@@ -91,6 +91,9 @@ struct FaultPort {
     fail_system_store: bool,
     /// Optional real WAL boundaries: first segment, active segment, journal start and V*.
     segment_bounds: Option<(u64, u64, u64, u64)>,
+    /// Injected captured SYSTEM-WAL first-live floor (`Some` only for the
+    /// tests whose fixture really creates the system journal).
+    system_wal_first: Option<u64>,
     pins_held: AtomicUsize,
     pins_released: AtomicUsize,
     events: Mutex<Vec<String>>,
@@ -113,6 +116,7 @@ impl FaultPort {
             fail_seal: false,
             fail_system_store: false,
             segment_bounds: None,
+            system_wal_first: None,
             pins_held: AtomicUsize::new(0),
             pins_released: AtomicUsize::new(0),
             events: Mutex::new(Vec::new()),
@@ -189,6 +193,11 @@ impl FaultPort {
         self.segment_bounds = Some((first_segment, active_segment, journal_from, wal_position));
         self
     }
+
+    fn with_system_wal_first(mut self, first: u64) -> Self {
+        self.system_wal_first = Some(first);
+        self
+    }
 }
 
 impl OnlineBackupPort for FaultPort {
@@ -230,7 +239,7 @@ impl OnlineBackupPort for FaultPort {
     }
 
     fn system_wal_first(&self) -> Option<u64> {
-        Some(2)
+        self.system_wal_first
     }
 
     fn seal_point(&self, repo: &str) -> Result<CapturedPoint, PortError> {
@@ -363,7 +372,7 @@ fn writer_filters_system_wal_below_captured_first_segment() {
     write_file(&system_wal.join("00000001.wal"), b"stale-system-wal");
     write_file(&system_wal.join("00000001.meta"), b"stale-system-meta");
     write_file(&system_wal.join("00000002.wal"), LIVE_WAL);
-    let port = FaultPort::single_repo(&source);
+    let port = FaultPort::single_repo(&source).with_system_wal_first(2);
 
     let report = run(&port, &source, &to).expect("system WAL filter backup");
     let snapshot_wal = report.dest_dir.join("shamir_db_meta.redb.shamirwal");
@@ -438,9 +447,9 @@ fn seed_truncated_real_wal(source: &Path) {
 /// both `None`) is refused at the COPY stage: the first-live floor is
 /// unknown there, dead segments 0 and 1 cannot be identified, and
 /// copying them would ship obsolete bytes a restore would replay. The
-/// refusal is repo-scoped — it fires even though the port pins the
-/// SYSTEM WAL floor at `Some(2)` — nothing is published and the whole
-/// destination is removed. Control: removing the marker makes the SAME
+/// refusal is repo-scoped — it fires on the repository WAL before any
+/// data-directory pass — nothing is published and the whole destination is
+/// removed. Control: removing the marker makes the SAME
 /// legacy WAL copy in full (0-based), pass preflight and publish.
 #[test]
 fn repo_wal_start_without_captured_floor_refuses_copy_and_legacy_control_publishes() {
@@ -698,6 +707,50 @@ fn manifest_write_conflict_fails_verifying_and_removes_destination() {
     assert!(
         port.pins_released() >= 1,
         "pins must be released after a manifest failure"
+    );
+    assert_eq!(
+        snapshot_tree(&source),
+        before,
+        "source data dir must be untouched"
+    );
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
+}
+
+/// A captured SYSTEM-WAL floor whose first-live segment is absent from the
+/// source journal refuses before publication instead of publishing a
+/// snapshot that silently lacks the segment the engine replays.
+#[test]
+fn writer_refuses_system_wal_missing_captured_first_segment() {
+    let source = temp_root("system_wal_missing_source");
+    let to = temp_root("system_wal_missing_to");
+    FaultPort::seed_source(&source, &["alpha"]);
+    let system_wal = source.join("shamir_db_meta.redb.shamirwal");
+    write_file(&system_wal.join("WAL_START"), b"start=2");
+    write_file(&system_wal.join("00000001.wal"), b"stale-system-wal");
+    let port = FaultPort::single_repo(&source).with_system_wal_first(2);
+    let before = snapshot_tree(&source);
+
+    let (stage, failure) =
+        expect_failed(run(&port, &source, &to).expect_err("missing first segment must fail"));
+
+    assert_eq!(stage, BackupStage::Copying);
+    assert!(
+        matches!(failure, OnlineBackupFailure::Copy(_)),
+        "missing system WAL first segment must refuse at the copy stage: {failure:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&to).expect("to dir").count(),
+        0,
+        "destination must be removed"
+    );
+    assert!(
+        !to.join("manifest.json").exists(),
+        "no manifest may be published from a refused copy"
+    );
+    assert!(
+        port.pins_released() >= 1,
+        "pins must be released after the copy refusal"
     );
     assert_eq!(
         snapshot_tree(&source),

@@ -2,6 +2,7 @@
 //! walk to the VERIFIED manifest, and its typed refusals.
 
 use shamir_collections::TMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -252,6 +253,37 @@ pub(crate) fn copy_dir_recursive(
     )
 }
 
+/// A journal directory (`*.shamirwal`) hosts the WAL's fixed control names.
+fn is_journal_dir_name(name: &OsStr) -> bool {
+    let suffix = b".shamirwal";
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.ends_with(suffix) {
+        return true;
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        return bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
+    }
+    false
+}
+
+/// The `WAL_START` control name, with case aliases on the case-insensitive
+/// filesystems (Windows, macOS).
+fn is_wal_start_marker(name: &OsStr) -> bool {
+    if name == OsStr::new("WAL_START") {
+        return true;
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        return name
+            .to_str()
+            .is_some_and(|text| text.eq_ignore_ascii_case("WAL_START"));
+    }
+    false
+}
+
 /// One directory of the walk: `src` is where it is read from and how the
 /// caller names it.
 fn copy_tree(
@@ -263,6 +295,7 @@ fn copy_tree(
     ledger: Option<&RestoreCopyLedger>,
 ) -> Result<(), CopyGateError> {
     let (real, named) = src;
+    let in_journal = named.file_name().is_some_and(is_journal_dir_name);
     for (file_name, kind) in list_strict(real).map_err(CopyGateError::Io)? {
         if exclude_cache && file_name == "cache" {
             continue;
@@ -273,6 +306,15 @@ fn copy_tree(
             continue;
         }
         let path = named.join(&file_name);
+        // A directory or a link wearing the control name is refused, never
+        // skipped: the marker must stay a regular file or the copy is not a
+        // journal the engine would accept.
+        if in_journal && is_wal_start_marker(&file_name) && kind != EntryKind::File {
+            return Err(CopyGateError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL_START entry {:?} is not a regular file", path),
+            )));
+        }
         if file_name.to_str().is_none() {
             if let Some(ledger) = ledger {
                 return Err(CopyGateError::UnmanifestedFile(ledger.relative(&path)));

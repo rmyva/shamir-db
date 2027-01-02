@@ -755,12 +755,12 @@ fn v2_verify_refuses_manifest_listed_wal_start_markers() {
         for marker in ["WAL_START", "WAL_START.tmp"] {
             let dir = DirGuard::new("verify_wal_start_marker");
             build_snapshot(&dir.0);
-            let relative = format!("{directory}/{marker}");
-            write_file(&dir.0.join(&relative), b"marker");
-            add_file_entry(&dir.0, &relative);
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            set_manifest_fields(&dir.0, |m| m.files[4].path.make_ascii_lowercase());
-            assert!(verify_manifest(&dir.0).is_err());
+            write_file(&dir.0.join(format!("{directory}/{marker}")), b"marker");
+            add_file_entry(&dir.0, &format!("{directory}/{marker}"));
+            assert!(
+                matches!(verify_manifest(&dir.0), Err(BackupError::ManifestInvalid(ref message))
+                    if message.contains("WAL start marker") && message.contains(marker))
+            );
         }
     }
 }

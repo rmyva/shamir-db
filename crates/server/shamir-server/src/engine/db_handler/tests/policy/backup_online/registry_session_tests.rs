@@ -57,7 +57,7 @@ fn remaining(deadline: Instant) -> Duration {
 /// passed to the registry is the system store's parent — the same root the
 /// engine catalogues repo store paths against.
 async fn fixture(root: &Path) -> (Arc<ShamirDb>, OnlineBackupRegistry) {
-    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
         .await
         .expect("init engine");
     db.create_db("app").await.expect("create_db");

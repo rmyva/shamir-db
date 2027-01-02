@@ -318,3 +318,61 @@ fn a_directory_that_was_restored_can_be_backed_up() {
     );
     assert_eq!(report.files_copied, 2, "the stale manifest is not copied");
 }
+
+/// The journal directory's `WAL_START` must be a regular file. A directory
+/// wearing the name is refused instead of skipped, so no snapshot that
+/// silently loses the marker is ever published.
+#[test]
+fn offline_backup_refuses_directory_wal_start_marker() {
+    for directory in ["repos/alpha.shamirwal", "shamir_db_meta.redb.shamirwal"] {
+        let (_temp, root) = scratch();
+        let data = root.join("data");
+        let wal_dir = data.join(directory);
+        fs::create_dir_all(&wal_dir).expect("WAL directory");
+        fs::write(wal_dir.join("00000001.wal"), b"dead segment").expect("dead segment");
+        fs::create_dir(wal_dir.join("WAL_START")).expect("directory named WAL_START");
+        let out = root.join("out");
+
+        let error = backup(&data, &out).expect_err("directory WAL_START must refuse");
+        assert!(
+            format!("{error}").contains("WAL_START"),
+            "unexpected refusal: {error}"
+        );
+        let no_manifest = fs::read_dir(&out).expect("destination root").all(|entry| {
+            !entry
+                .expect("entry")
+                .path()
+                .join(MANIFEST_FILE_NAME)
+                .exists()
+        });
+        assert!(no_manifest, "no snapshot manifest may be published");
+    }
+}
+
+/// A link wearing the control name is refused without following it: the copy
+/// must never turn a non-regular `WAL_START` into a silent skip.
+#[cfg(unix)]
+#[test]
+fn offline_backup_refuses_symlink_wal_start_marker() {
+    let (_temp, root) = scratch();
+    let data = root.join("data");
+    let wal_dir = data.join("repos/alpha.shamirwal");
+    fs::create_dir_all(&wal_dir).expect("WAL directory");
+    fs::write(root.join("marker-target"), b"marker bytes").expect("link target");
+    symlink(root.join("marker-target"), wal_dir.join("WAL_START")).expect("symlink");
+    let out = root.join("out");
+
+    let error = backup(&data, &out).expect_err("symlinked WAL_START must refuse");
+    assert!(
+        format!("{error}").contains("WAL_START"),
+        "unexpected refusal: {error}"
+    );
+    let no_manifest = fs::read_dir(&out).expect("destination root").all(|entry| {
+        !entry
+            .expect("entry")
+            .path()
+            .join(MANIFEST_FILE_NAME)
+            .exists()
+    });
+    assert!(no_manifest, "no snapshot manifest may be published");
+}

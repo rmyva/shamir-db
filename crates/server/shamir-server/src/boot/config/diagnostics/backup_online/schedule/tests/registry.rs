@@ -205,7 +205,7 @@ async fn failed_scheduled_copy_completes_false_without_starting_retention() {
     let root = source.path();
     let deadline = Instant::now() + Duration::from_secs(170);
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
@@ -326,7 +326,7 @@ async fn refused_manifest_capture_records_no_provenance_or_fallback_attribution(
     let to = to.canonicalize().expect("canonical destination");
     let root = source.path();
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
@@ -447,7 +447,7 @@ async fn marker_obstruction_counts_retention_failure_and_records_provenance() {
     let root = source.path();
     let deadline = Instant::now() + Duration::from_secs(170);
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
@@ -630,7 +630,7 @@ async fn scheduled_failure_renders_stage_and_reason_without_paths() {
     let root = source.path();
     let deadline = Instant::now() + Duration::from_secs(170);
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
@@ -762,7 +762,7 @@ async fn parked_retention_refuses_admission_and_a_panic_is_one_retention_failure
     let manual = manual.canonicalize().expect("canonical manual destination");
     let root = source.path();
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
@@ -910,7 +910,7 @@ async fn post_publication_panic_is_one_retention_failure_and_never_a_second_copy
     let to = to.canonicalize().expect("canonical destination");
     let root = source.path();
     let db = tokio::time::timeout(WAIT, async {
-        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
+        let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
             .await
             .expect("init durable engine");
         db.create_db("app").await.expect("create database");
