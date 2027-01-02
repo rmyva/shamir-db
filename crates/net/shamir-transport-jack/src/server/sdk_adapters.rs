@@ -1,5 +1,6 @@
 //! mcp-jack SDK state, nonce, and native-tool adapters.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,22 @@ use mcp_jack::server::verify::{NativeCall, NativeResult, NativeTools, TOOL_WHOAM
 use crate::config::JackEncryption;
 use crate::dispatch::JackKeyStore;
 use crate::nonce::BoundedNonceAdmission;
+
+// Request-scoped hook for a registered key that the SDK finds inactive. The caller must
+// independently verify the captured request before reporting an inactive-key audit event.
+tokio::task_local! {
+    static INACTIVE_LOOKUP_AUDIT: Box<dyn Fn(&str) + Send + Sync>;
+}
+
+pub(super) async fn with_lookup_audit<F>(
+    audit: impl Fn(&str) + Send + Sync + 'static,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    INACTIVE_LOOKUP_AUDIT.scope(Box::new(audit), future).await
+}
 
 /// How far the signing time of a request may be from the clock of the verifier.
 pub(super) const WINDOW_SECONDS: i64 = 30;
@@ -27,6 +44,30 @@ pub(super) fn unix_seconds() -> i64 {
 pub(super) struct KeyState {
     pub(super) keys: Arc<dyn JackKeyStore>,
 }
+
+impl KeyState {
+    pub(super) fn lookup_registered_key(&self, kid: &str) -> Option<([u8; 32], String)> {
+        let key = self.keys.lookup(kid)?;
+        if key.key_id != kid || key_id(&key.public_key) != kid {
+            return None;
+        }
+        Some((key.public_key, key.user_name))
+    }
+
+    pub(super) fn is_active(&self, key_id: &str) -> bool {
+        self.keys.is_active(key_id)
+    }
+
+    pub(super) fn inactive_key_verified(
+        &self,
+        key_id: &str,
+        user_name: &str,
+        peer: std::net::IpAddr,
+    ) {
+        self.keys.inactive_key_verified(key_id, user_name, peer);
+    }
+}
+
 impl StateStore for KeyState {
     fn view(&self) -> StateView {
         StateView::default()
@@ -35,6 +76,10 @@ impl StateStore for KeyState {
     fn lookup(&self, kid: &str) -> Option<RegistryEntry> {
         let key = self.keys.lookup(kid)?;
         if key.key_id != kid || key_id(&key.public_key) != kid {
+            return None;
+        }
+        if !self.keys.is_active(kid) {
+            let _ = INACTIVE_LOOKUP_AUDIT.try_with(|audit| audit(kid));
             return None;
         }
         Some(RegistryEntry {

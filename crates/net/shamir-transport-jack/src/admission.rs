@@ -14,6 +14,7 @@ struct HostUse {
     window: u64,
     requests: usize,
     body_bytes: usize,
+    rejected_bodies: usize,
 }
 
 /// Limits of concurrent connections, of requests per window and of body bytes, all per host.
@@ -95,6 +96,7 @@ impl AddressAdmission {
             window,
             requests: 0,
             body_bytes: 0,
+            rejected_bodies: 0,
         });
         let host_use = entry.get_mut();
         // A caller that read the clock just before the change counts in the newer window.
@@ -141,6 +143,25 @@ impl AddressAdmission {
         });
     }
 
+    fn take_rejected_body(&self, host: IpAddr) -> bool {
+        self.hosts
+            .update_sync(&host, |_, host_use| {
+                if host_use.rejected_bodies != 0 {
+                    false
+                } else {
+                    host_use.rejected_bodies = 1;
+                    true
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    fn give_rejected_body(&self, host: IpAddr) {
+        let _ = self.hosts.update_sync(&host, |_, host_use| {
+            host_use.rejected_bodies = host_use.rejected_bodies.saturating_sub(1);
+        });
+    }
+
     /// Forgets the idle hosts of older windows, once per window.
     fn purge(&self, window: u64) {
         if self.purged_window.fetch_max(window, Ordering::AcqRel) < window {
@@ -177,6 +198,16 @@ impl AddressToken {
     /// Gives back what [`Self::take_body_bytes`] took.
     pub(crate) fn give_body_bytes(&self, bytes: usize) {
         self.owner.give_body_bytes(self.host, bytes);
+    }
+
+    /// Takes the single rejected-body slot of this address.
+    pub(crate) fn take_rejected_body(&self) -> bool {
+        self.owner.take_rejected_body(self.host)
+    }
+
+    /// Gives back the rejected-body slot of this address.
+    pub(crate) fn give_rejected_body(&self) {
+        self.owner.give_rejected_body(self.host);
     }
 }
 

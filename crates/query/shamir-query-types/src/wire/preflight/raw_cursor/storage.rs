@@ -6,6 +6,9 @@ use super::cursor::{
     MAX_RAW_WIRE_DEPTH,
 };
 use super::filter_value::walk_filter_value_payload;
+use shamir_collections::{TFxSet, THasher};
+#[cfg(test)]
+use std::cell::Cell;
 
 /// Read a storage value frame, rejecting MessagePack extension markers.
 fn read_storage_frame(cursor: &mut RawCursor<'_>) -> Result<Frame, RawCursorError> {
@@ -39,10 +42,9 @@ pub(crate) fn walk_storage_value(body: &[u8]) -> Result<(), RawCursorError> {
         }
         if let (Some(seen), true) = (frame.seen.as_mut(), frame.remaining % 2 == 0) {
             let field_id = read_storage_key(&mut cursor)?;
-            if seen.contains(&field_id) {
+            if !seen.insert(field_id) {
                 return Err(RawCursorError::Malformed);
             }
-            seen.push(field_id);
             frame.remaining -= 1;
             continue;
         }
@@ -52,11 +54,74 @@ pub(crate) fn walk_storage_value(body: &[u8]) -> Result<(), RawCursorError> {
     }
 }
 
+/// Maps up to this many fields check a repeated id with a linear scan;
+/// larger maps switch to a hash set so the check stays linear.
+const SMALL_SEEN_LIMIT: usize = 32;
+
+/// Decoded field ids of one open storage map, rejecting a repeated id.
+enum SeenFields {
+    Small(Vec<u64>),
+    Large(TFxSet<u64>),
+}
+
+impl SeenFields {
+    /// Record `id`; `false` when it was already seen in this map.
+    fn insert(&mut self, id: u64) -> bool {
+        match self {
+            SeenFields::Small(ids) => {
+                count_linear_scan(ids.len());
+                if ids.contains(&id) {
+                    return false;
+                }
+                if ids.len() >= SMALL_SEEN_LIMIT {
+                    let mut set =
+                        TFxSet::with_capacity_and_hasher(ids.len() + 1, THasher::default());
+                    set.extend(ids.iter().copied());
+                    set.insert(id);
+                    *self = SeenFields::Large(set);
+                } else {
+                    ids.push(id);
+                }
+                true
+            }
+            SeenFields::Large(set) => set.insert(id),
+        }
+    }
+}
+
+/// Count the comparisons of one small-path linear scan.
+#[cfg(test)]
+fn count_linear_scan(len: usize) {
+    SEEN_LINEAR_SCANS.with(|cell| cell.set(cell.get() + len as u64));
+}
+
+/// No counter outside tests.
+#[cfg(not(test))]
+fn count_linear_scan(_len: usize) {}
+
+#[cfg(test)]
+thread_local! {
+    /// Linear comparisons the small-path duplicate scan made on this thread.
+    static SEEN_LINEAR_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reset the small-path scan counter for the calling thread.
+#[cfg(test)]
+pub(in crate::wire::preflight) fn reset_seen_linear_scans() {
+    SEEN_LINEAR_SCANS.with(|cell| cell.set(0));
+}
+
+/// Linear comparisons the small-path duplicate scan made on this thread.
+#[cfg(test)]
+pub(in crate::wire::preflight) fn seen_linear_scans() -> u64 {
+    SEEN_LINEAR_SCANS.with(Cell::get)
+}
+
 /// One open storage container: the remaining child slots plus, for maps, the
 /// decoded field ids seen so far (the per-map duplicate rejection set).
 struct StorageFrame {
     remaining: usize,
-    seen: Option<Vec<u64>>,
+    seen: Option<SeenFields>,
 }
 
 /// Push a storage container onto the walk stack with the same depth ledger
@@ -68,7 +133,7 @@ fn push_storage_frame(stack: &mut Vec<StorageFrame>, frame: Frame) -> Result<(),
         // Checked arithmetic: a map count that would overflow the slot count
         // cannot fit in the frame and is rejected as truncated.
         Frame::Map(count) => (
-            Some(Vec::new()),
+            Some(SeenFields::Small(Vec::new())),
             count.checked_mul(2).ok_or(RawCursorError::Truncated)?,
         ),
     };
@@ -231,10 +296,9 @@ pub(crate) fn walk_template_storage_value(body: &[u8]) -> Result<(), RawCursorEr
         }
         if let (Some(seen), true) = (frame.seen.as_mut(), frame.remaining % 2 == 0) {
             let field_id = read_storage_key(&mut cursor)?;
-            if seen.contains(&field_id) {
+            if !seen.insert(field_id) {
                 return Err(RawCursorError::Malformed);
             }
-            seen.push(field_id);
             frame.remaining -= 1;
             continue;
         }

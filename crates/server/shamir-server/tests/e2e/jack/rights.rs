@@ -105,7 +105,7 @@ async fn a_destructive_operation_waits_for_its_confirmation() {
     assert_refused(&refused, "hmac_required");
     assert_eq!(
         message(&refused),
-        r#"not confirmed: add "hmac": "confirm" to drop_table at $.batch.queries.gone"#
+        r#"not confirmed: add "hmac": "confirm" to drop_table database "app", repository "main", table "drafts" at $.batch.queries.gone"#
     );
     // Nothing of the batch ran, its write neither.
     let read = r#"{"notes": {"from": "notes"}, "drafts": {"from": "drafts"}}"#;

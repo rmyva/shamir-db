@@ -9,6 +9,22 @@ const CONNECTIONS: &str = "shamir_jack_connections_total";
 const REQUESTS: &str = "shamir_jack_requests_total";
 const AMBIGUOUS_KEYS: &str = "shamir_jack_ambiguous_keys_total";
 const SESSIONS: &str = "shamir_jack_sessions";
+const AUTHENTICATION_RESULTS: [&str; 14] = [
+    "auth_missing",
+    "auth_malformed",
+    "auth_unsupported_version",
+    "auth_unknown_key",
+    "auth_inactive_key",
+    "auth_timestamp",
+    "auth_signature",
+    "auth_replay",
+    "auth_unavailable",
+    "auth_encryption_required",
+    "auth_encryption_session",
+    "auth_decryption",
+    "auth_session_limit",
+    "auth_other",
+];
 
 /// What became of one database request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +78,9 @@ pub(in crate::engine::server::jack) fn show_zero_counters() {
     metrics::counter!(AMBIGUOUS_KEYS).increment(0);
     for outcome in RequestOutcome::ALL {
         metrics::counter!(REQUESTS, "outcome" => outcome.label()).increment(0);
+    }
+    for result in AUTHENTICATION_RESULTS {
+        metrics::counter!(CONNECTIONS, "result" => result).increment(0);
     }
 }
 
