@@ -17,6 +17,9 @@
 | `response` | no panic and a stable round trip of `decode_db_response` |
 | `push`, `grant`, `subscription_data` | the decoder does not panic and round-trips |
 | `tcp_frame`, `http_head` | the result does not depend on how the stream is cut (first nine input bytes: the cut) |
+| `named_request` | no panic, a refusal has a place, depth is bounded, an accepted text lowers to bytes the server's decoder takes (with an id for every name, and with a fixed dictionary) |
+| `named_reply` | no panic; an accepted reply renders again to an equal one; "not applied" only where the text says so |
+| `jack_request` | one listener connection over a pipe (first byte, modulo 3: all bytes, a signed body, what follows an unproven `Jack-Auth`): it ends, is reported once, only a signed request is dispatched |
 | `record_view` | `RecordView` gives the values of the full decoder |
 | `admit_module`, `compile` | no panic; a compiled module is admitted |
 | `numbers` | evaluator, bytes pre-filter, `IN`, MIN/MAX, ORDER BY and the index key agree; the order is transitive |
@@ -29,6 +32,11 @@
 * `record_view` skips records nested 128 levels or deeper (the view refuses
   them, the full decoder does not), and compares non-canonical input only when
   the view can walk all of it.
+
+* `named_reply` accepts a re-rendered reply that a size bound refuses: tags and
+  `$map` add levels and values.
+* `jack_request` cannot forge an encrypted session. The listener parts inside
+  `shamir-server` are covered by a seeded random test there (`refusal_tests.rs`).
 
 Narrow these when the behaviour behind them changes.
 

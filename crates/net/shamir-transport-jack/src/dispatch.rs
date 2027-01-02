@@ -26,12 +26,17 @@ impl fmt::Debug for JackKey {
 
 /// Read-only synchronous key lookup, suitable for the SDK StateStore adapter.
 pub trait JackKeyStore: Send + Sync {
-    /// Finds a current key entry by mcp-jack key id.
-    ///
-    /// Asked for every well-formed request before anything about it is proven, and again when its
-    /// signature is checked. It must answer from memory, in a time that does not tell whether
-    /// the key exists.
+    /// Finds an enrolled key by mcp-jack key id. Keep inactive enrolled records available here so
+    /// the transport can verify their signatures before refusing them.
     fn lookup(&self, key_id: &str) -> Option<JackKey>;
+
+    /// Whether a known key remains active in the authoritative directory.
+    fn is_active(&self, _key_id: &str) -> bool {
+        true
+    }
+
+    /// Called after the body signature verifies for a known inactive key.
+    fn inactive_key_verified(&self, _key_id: &str, _user_name: &str, _peer: IpAddr) {}
 }
 
 /// Connection gate called before reading any bytes from the socket.

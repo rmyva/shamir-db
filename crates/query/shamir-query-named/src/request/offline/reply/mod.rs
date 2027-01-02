@@ -4,6 +4,8 @@
 mod named_reply;
 mod refusal;
 mod result;
+#[cfg(feature = "testsupport")]
+mod rewrite;
 mod value;
 
 pub use named_reply::NamedReply;

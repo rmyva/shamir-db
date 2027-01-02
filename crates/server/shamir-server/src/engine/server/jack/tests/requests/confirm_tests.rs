@@ -43,7 +43,10 @@ async fn a_destructive_operation_needs_the_word() {
     let root = server.caller("root", true).await;
 
     let reply = root.batch(&drop_users("")).await;
-    assert_unconfirmed(&reply, "drop_table at $.batch.queries.gone");
+    assert_unconfirmed(
+        &reply,
+        r#"drop_table database "app", repository "main", table "users" at $.batch.queries.gone"#,
+    );
 
     // A tag made elsewhere is no confirmation here.
     let reply = root.batch(&drop_users(r#", "hmac": "cafe""#)).await;
@@ -80,7 +83,10 @@ async fn an_unconfirmed_batch_registers_no_name() {
             }"#,
         )
         .await;
-    assert_unconfirmed(&reply, "drop_table at $.batch.queries.gone");
+    assert_unconfirmed(
+        &reply,
+        r#"drop_table database "app", repository "main", table "users" at $.batch.queries.gone"#,
+    );
     assert!(server.registered(&["unused_name"]).await.is_empty());
     server.stop().await;
 }
@@ -104,7 +110,7 @@ async fn the_word_counts_in_nested_batches_and_loops() {
     let reply = root.batch(&nested("")).await;
     assert_unconfirmed(
         &reply,
-        "drop_table at $.batch.queries.inner.batch.queries.gone",
+        r#"drop_table database "app", repository "main", table "users" at $.batch.queries.inner.batch.queries.gone"#,
     );
     let reply = root.batch(&nested(r#", "hmac": "confirm""#)).await;
     assert_eq!(reply["kind"], "batch", "{reply}");
@@ -119,7 +125,7 @@ async fn an_account_request_takes_the_word_too() {
     let promote =
         |hmac: &str| format!(r#"{{"op": "set_superuser", "user": "bob", "on": true{hmac}}}"#);
     let reply = root.ask(&promote("")).await;
-    assert_unconfirmed(&reply, "set_superuser at $");
+    assert_unconfirmed(&reply, r#"set_superuser user "bob", on true at $"#);
     // The word is no help to anyone else, so it is not asked for.
     let alice = server.caller("alice", false).await;
     let reply = alice.ask(&promote("")).await;
@@ -146,7 +152,9 @@ async fn a_migration_that_drops_something_is_told_to_send_it_by_itself() {
         assert!(message.contains(r#""hmac": "confirm""#), "{message}");
         assert!(
             message
-                .ends_with("drop_table at $.batch.queries.migrate.payload.migration.operations[0]"),
+                .ends_with(
+                    r#"drop_table database "app", repository "main", table "users" at $.batch.queries.migrate.payload.migration.operations[0]"#,
+                ),
             "{message}"
         );
     }

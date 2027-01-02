@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 [features]
 # The checksums of schema migrations, for a program that applies them.
 crypto = ["shamir-query-builder/crypto"]
+# TEST-ONLY: `NamedReply::rewritten` for `shamir-fuzz-checks`.
+testsupport = []
 
 [dependencies]
 shamir-query-types = { path = "../shamir-query-types", default-features = false }

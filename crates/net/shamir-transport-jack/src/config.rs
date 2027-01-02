@@ -33,8 +33,9 @@ pub struct JackLimits {
     /// takes about 8 times its size in copies while it is checked and 3 times during dispatch.
     pub max_body_bytes: usize,
     /// Request body bytes that all connections together may hold, at least `max_body_bytes`.
-    /// Bytes are charged as they arrive, once each, and until the reply is built. For the memory
-    /// that they take see `max_body_bytes`.
+    /// Bytes are charged as they arrive, once each, and until the reply is built. The body of a
+    /// request that is refused anyway reserves its room before it arrives. For the memory that
+    /// they take see `max_body_bytes`.
     pub max_buffered_bytes: usize,
     /// Share of one host in `max_buffered_bytes`, at least `max_body_bytes`. `None` is a quarter
     /// of `max_buffered_bytes`, but never less than one full body.

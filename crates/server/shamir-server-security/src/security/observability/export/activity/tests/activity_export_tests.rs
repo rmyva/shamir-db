@@ -61,7 +61,13 @@ fn parse_samples(rendered: &str) -> BTreeMap<&str, u64> {
 fn auth_attempt_admission_is_zero_touched_on_registration() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
-    metrics::with_local_recorder(&recorder, super::super::process::register_process_counters);
+    metrics::with_local_recorder(&recorder, || {
+        super::super::process::register_process_counters();
+        super::super::jack::describe_jack_metrics();
+        metrics::counter!("shamir_jack_connections_total", "result" => "auth_unknown_key")
+            .increment(0);
+        metrics::counter!("shamir_jack_requests_total", "outcome" => "not_run").increment(0);
+    });
 
     let rendered = handle.render();
     assert!(
@@ -70,6 +76,62 @@ fn auth_attempt_admission_is_zero_touched_on_registration() {
             .any(|line| line == "auth_attempts_total{result=\"admission\"} 0"),
         "admission must be exported as zero before an attempt: {rendered}"
     );
+    let help = rendered
+        .lines()
+        .find(|line| line.starts_with("# HELP auth_attempts_total "))
+        .expect("auth_attempts_total HELP");
+    assert!(help.contains("Non-JACK listener"), "wrong scope: {help}");
+    assert!(
+        help.contains(r#"shamir_jack_connections_total{result="auth_unknown_key"}"#)
+            && help.contains("other auth_* result labels")
+            && help.contains(r#"shamir_jack_requests_total{outcome="not_run"}"#)
+            && help.contains("bucketed by terminal result"),
+        "auth_attempts_total HELP must name separate JACK auth and post-auth refusal series: {help}"
+    );
+    assert!(rendered
+        .lines()
+        .any(|line| { line == r#"shamir_jack_connections_total{result="auth_unknown_key"} 0"# }));
+    assert!(rendered
+        .lines()
+        .any(|line| line == r#"shamir_jack_requests_total{outcome="not_run"} 0"#));
+}
+
+#[test]
+fn jack_request_help_names_rate_limit_and_concurrency_series() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        super::super::jack::describe_jack_metrics();
+        metrics::counter!("shamir_jack_requests_total", "outcome" => "not_run").increment(0);
+        metrics::counter!("shamir_jack_connections_total", "result" => "key_request_limit")
+            .increment(0);
+    });
+
+    let rendered = handle.render();
+    let request_help = rendered
+        .lines()
+        .find(|line| line.starts_with("# HELP shamir_jack_requests_total "))
+        .expect("JACK request counter HELP");
+    assert!(
+        request_help.contains(r#"shamir_jack_requests_total{outcome="not_run"}"#),
+        "JACK rate-limit refusal scope must name the not_run request series: {request_help}"
+    );
+    let connection_help = rendered
+        .lines()
+        .find(|line| line.starts_with("# HELP shamir_jack_connections_total "))
+        .expect("JACK connection counter HELP");
+    assert!(
+        connection_help.contains(r#"shamir_jack_connections_total{result="key_request_limit"}"#)
+            && connection_help.contains("only per-key concurrency admission refusals")
+            && connection_help.contains("not post-auth rate-limit refusals"),
+        "JACK concurrency scope must be distinct from post-auth rate limiting: {connection_help}"
+    );
+    assert!(rendered
+        .lines()
+        .any(|line| line == r#"shamir_jack_requests_total{outcome="not_run"} 0"#));
+    assert!(rendered
+        .lines()
+        .any(|line| { line == r#"shamir_jack_connections_total{result="key_request_limit"} 0"# }));
 }
 
 /// Gauge agreement across the exporter: every rendered sample value

@@ -1,0 +1,6 @@
+0POST /mcp HTTP/1.1
+Host: localhost
+Jack-Auth: v1 kid=AAAA
+Content-Length: 2
+
+{}
