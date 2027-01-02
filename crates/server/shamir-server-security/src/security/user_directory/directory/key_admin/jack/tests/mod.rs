@@ -2,3 +2,4 @@
 
 mod jack_key_tests;
 mod lifecycle_tests;
+mod replacement_tests;

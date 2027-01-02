@@ -98,3 +98,24 @@ path = "fuzz_targets/wasm/compile.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "named_request"
+path = "fuzz_targets/named/named_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "named_reply"
+path = "fuzz_targets/named/named_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jack_request"
+path = "fuzz_targets/transport/jack_request.rs"
+test = false
+doc = false
+bench = false

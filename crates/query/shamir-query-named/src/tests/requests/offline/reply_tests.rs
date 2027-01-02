@@ -419,6 +419,31 @@ fn a_reply_that_cannot_be_read() {
     }
 }
 
+/// The place of a receipt names a long alias in short: a path that copied it for
+/// every result under it would cost their product.
+#[test]
+fn a_long_alias_is_cut_in_the_place_of_a_receipt() {
+    let alias = "a".repeat(10_000);
+    let text = format!(
+        r#"{{
+            "kind": "batch",
+            "response": {{
+                "results": {{
+                    "{alias}": {{
+                        "records": [],
+                        "receipt": {{"tx_id": 7, "status": "indeterminate"}}
+                    }}
+                }}
+            }}
+        }}"#
+    );
+    let NamedReplyError::Unreadable(error) = NamedReply::parse(&text).unwrap_err() else {
+        panic!("the reply is unreadable");
+    };
+    assert!(error.path.len() < 200, "{} bytes", error.path.len());
+    assert!(error.path.ends_with(".receipt.status"), "{}", error.path);
+}
+
 /// What a function returns may look like a receipt; only results are judged.
 #[test]
 fn a_returned_value_is_no_receipt() {

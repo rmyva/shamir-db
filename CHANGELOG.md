@@ -73,6 +73,12 @@ What changed for those who built from source before is in
   [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
 - The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
   Windows.
+- Limits of the listener: the body of a request that is refused anyway takes part of a small budget of
+  its own; a key opens at most 2 sessions a second, a subnet 50. An unknown and a revoked key take
+  the same work and get the same answer. The metrics of the logins exist before the first
+  request, and the alert does not count outcomes that are no attack (#2802).
+- After a write whose outcome is unknown the wait before reading again is 150 seconds with the
+  default limits, not 120: the clocks may differ by 30 (#2802).
 - The log line `mcp-jack listener bound` names the key that callers pin, as `answer_key` with
   `answer_key_id`. No stop of the server is needed any more to learn it; `jack-public-key` stays.
 - One address may have as many connections at once as a key requests (`max_requests_per_key`), at
