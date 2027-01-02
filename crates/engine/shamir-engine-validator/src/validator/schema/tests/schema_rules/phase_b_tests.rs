@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use shamir_funclib::registry::FnEntry;
 use shamir_funclib::scalar_resolver::{ScalarResolver, UserScalarLayer};
 use shamir_query_types::wire::WireFaultCode;
+use shamir_types::record_view::ScalarRef;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
@@ -561,4 +562,65 @@ fn cross_field_string_eq_rejects() {
     let v = check_extended_no_ctx(&rule, &qv);
     assert!(!v.is_ok(), "different strings should fail Eq");
     assert_eq!(v.errors[0].0.code, WireFaultCode::CompareViolation);
+}
+
+#[test]
+fn compare_op_int_above_2_53_vs_f64() {
+    let lhs = ScalarRef::Int(9_007_199_254_740_993_i64);
+    let rhs = ScalarRef::F64(9_007_199_254_740_992.0_f64);
+    assert_eq!(CompareOp::Gt.eval_scalar(lhs, rhs), Some(true));
+    assert_eq!(CompareOp::Lt.eval_scalar(lhs, rhs), Some(false));
+    assert_eq!(CompareOp::Eq.eval_scalar(lhs, rhs), Some(false));
+    assert_eq!(CompareOp::Ne.eval_scalar(lhs, rhs), Some(true));
+    assert_eq!(CompareOp::Ge.eval_scalar(lhs, rhs), Some(true));
+    assert_eq!(CompareOp::Le.eval_scalar(lhs, rhs), Some(false));
+}
+
+#[test]
+fn compare_op_f64_2_53_vs_int_above_2_53() {
+    let lhs = ScalarRef::F64(9_007_199_254_740_992.0_f64);
+    let rhs = ScalarRef::Int(9_007_199_254_740_993_i64);
+    assert_eq!(CompareOp::Lt.eval_scalar(lhs, rhs), Some(true));
+    assert_eq!(CompareOp::Gt.eval_scalar(lhs, rhs), Some(false));
+}
+
+#[test]
+fn compare_op_int_below_negative_2_53_vs_f64() {
+    let lhs = ScalarRef::Int(-9_007_199_254_740_993_i64);
+    let rhs = ScalarRef::F64(-9_007_199_254_740_992.0_f64);
+    assert_eq!(CompareOp::Lt.eval_scalar(lhs, rhs), Some(true));
+    assert_eq!(CompareOp::Gt.eval_scalar(lhs, rhs), Some(false));
+}
+
+#[test]
+fn compare_op_int_vs_f64_equal_values() {
+    let big = ScalarRef::Int(9_007_199_254_740_992_i64);
+    let big_f = ScalarRef::F64(9_007_199_254_740_992.0_f64);
+    assert_eq!(CompareOp::Eq.eval_scalar(big, big_f), Some(true));
+    assert_eq!(
+        CompareOp::Eq.eval_scalar(ScalarRef::Int(42), ScalarRef::F64(42.0)),
+        Some(true)
+    );
+}
+
+#[test]
+fn compare_op_int_vs_nan_is_none() {
+    let ops = [
+        CompareOp::Lt,
+        CompareOp::Le,
+        CompareOp::Eq,
+        CompareOp::Ne,
+        CompareOp::Ge,
+        CompareOp::Gt,
+    ];
+    for op in ops {
+        assert_eq!(
+            op.eval_scalar(ScalarRef::Int(1), ScalarRef::F64(f64::NAN)),
+            None
+        );
+        assert_eq!(
+            op.eval_scalar(ScalarRef::F64(f64::NAN), ScalarRef::Int(1)),
+            None
+        );
+    }
 }

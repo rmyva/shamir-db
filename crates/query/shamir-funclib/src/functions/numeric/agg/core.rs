@@ -31,7 +31,7 @@
 use super::dedup::{hash_value, same_bucket};
 use crate::compare;
 use crate::registry::ScalarError;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use shamir_collections::TFxMap;
 use shamir_types::types::value::QueryValue;
@@ -675,10 +675,15 @@ impl Aggregator for PercentileAgg {
         }
         self.vals.sort_by(compare::compare);
         let n = self.vals.len();
-        // Nearest-rank method.
-        let idx = ((self.p * n as f64).ceil() as usize)
-            .saturating_sub(1)
-            .min(n - 1);
+        // Nearest-rank method, exact in Decimal to avoid float rounding (e.g. 0.07 * 100).
+        let rank = match Decimal::from_f64(self.p)
+            .and_then(|p| p.checked_mul(Decimal::from(n)))
+            .map(|prod| prod.ceil())
+        {
+            Some(ceil) => ceil.to_usize().unwrap_or(n),
+            None => (self.p * n as f64).ceil() as usize,
+        };
+        let idx = rank.saturating_sub(1).min(n - 1);
         Ok(self.vals.swap_remove(idx))
     }
 }

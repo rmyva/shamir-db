@@ -288,6 +288,62 @@ fn cast_big_to_float_is_dec() {
 }
 
 #[test]
+fn big_to_dec_is_exact_and_errors_beyond_decimal_range() {
+    let r = reg();
+    let dec_ty = QueryValue::Str("dec".into());
+    // 2^63 + 1: previously the f64 fallback rounded it to ...808.
+    let past_i64_max = QueryValue::Big(BigInt::from(9_223_372_036_854_775_809u64));
+    assert_eq!(
+        r.call("to_dec", std::slice::from_ref(&past_i64_max))
+            .unwrap(),
+        dec("9223372036854775809")
+    );
+    assert_eq!(
+        r.call("to_float", std::slice::from_ref(&past_i64_max))
+            .unwrap(),
+        dec("9223372036854775809")
+    );
+    assert_eq!(
+        r.call("try_cast", &[past_i64_max, dec_ty.clone()]).unwrap(),
+        dec("9223372036854775809")
+    );
+
+    // u64::MAX must round-trip exactly, not through f64.
+    let u64_max = QueryValue::Big(BigInt::from(u64::MAX));
+    assert_eq!(
+        r.call("to_dec", std::slice::from_ref(&u64_max)).unwrap(),
+        dec("18446744073709551615")
+    );
+    assert_eq!(
+        r.call("to_float", std::slice::from_ref(&u64_max)).unwrap(),
+        dec("18446744073709551615")
+    );
+    assert_eq!(
+        r.call("try_cast", &[u64_max, dec_ty.clone()]).unwrap(),
+        dec("18446744073709551615")
+    );
+
+    // 10^30 fits i128 but exceeds Decimal's range → cast_failed.
+    let too_large = QueryValue::Big(BigInt::from(10u128).pow(30));
+    assert_eq!(
+        r.call("to_dec", std::slice::from_ref(&too_large))
+            .unwrap_err()
+            .code,
+        "cast_failed"
+    );
+    assert_eq!(
+        r.call("to_float", std::slice::from_ref(&too_large))
+            .unwrap_err()
+            .code,
+        "cast_failed"
+    );
+    assert_eq!(
+        r.call("try_cast", &[too_large, dec_ty]).unwrap_err().code,
+        "cast_failed"
+    );
+}
+
+#[test]
 fn rv_funclib_1ef53ab4_f64_to_i64_exclusive_upper_bound() {
     let r = reg();
     // 2^63 is representable exactly as f64 (i64::MAX as f64 rounds up to

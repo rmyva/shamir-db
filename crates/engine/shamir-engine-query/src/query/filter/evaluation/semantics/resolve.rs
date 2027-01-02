@@ -485,6 +485,10 @@ fn eval_filter_expr(
             // arithmetic works over Dec-valued operands. Precision loss for
             // extreme scale is accepted (same tradeoff as compare_values).
             QueryValue::Dec(d) => d.to_f64(),
+            // Big operand (e.g. a promoted-u64 field): fallback only, used
+            // when the other operand is float/non-integer and the operation
+            // cannot be performed exactly via `as_big`/`as_dec`.
+            QueryValue::Big(b) => b.to_f64(),
             _ => None,
         }
     }
@@ -506,17 +510,54 @@ fn eval_filter_expr(
     }
 
     /// Numeric binary op — preserves `Int` when both operands are `Int`
-    /// (and the result is exact for `+`/`-`/`*`), otherwise promotes to `F64`.
+    /// (and the result is exact for `+`/`-`/`*`), keeps exact integer
+    /// arithmetic via `Big` when either operand is a `Big` (falling back to
+    /// `Dec` for decimal operands, then to `F64` for float operands).
+    #[inline]
+    fn as_big(v: &QueryValue) -> Option<num_bigint::BigInt> {
+        match v {
+            QueryValue::Big(b) => Some(b.clone()),
+            QueryValue::Int(i) => Some(num_bigint::BigInt::from(*i)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_dec(v: &QueryValue) -> Option<rust_decimal::Decimal> {
+        match v {
+            QueryValue::Dec(d) => Some(*d),
+            QueryValue::Int(i) => Some(rust_decimal::Decimal::from(*i)),
+            QueryValue::Big(b) => b
+                .to_i128()
+                .and_then(|n| rust_decimal::Decimal::try_from_i128_with_scale(n, 0).ok()),
+            _ => None,
+        }
+    }
+
+    /// Numeric binary op — preserves `Int` when both operands are `Int`
+    /// (and the result is exact for `+`/`-`/`*`), keeps exact integer
+    /// arithmetic via `Big` when either operand is a `Big` (falling back to
+    /// `Dec` for decimal operands, then to `F64` for float operands).
     #[inline]
     fn numeric_binop(
         a: &QueryValue,
         b: &QueryValue,
         int_op: impl Fn(i64, i64) -> Option<i64>,
+        big_op: impl Fn(&num_bigint::BigInt, &num_bigint::BigInt) -> num_bigint::BigInt,
+        dec_op: impl Fn(rust_decimal::Decimal, rust_decimal::Decimal) -> Option<rust_decimal::Decimal>,
         float_op: impl Fn(f64, f64) -> f64,
     ) -> Option<QueryValue> {
         if let (QueryValue::Int(x), QueryValue::Int(y)) = (a, b) {
             if let Some(r) = int_op(*x, *y) {
                 return Some(QueryValue::Int(r));
+            }
+        }
+        if matches!(a, QueryValue::Big(_)) || matches!(b, QueryValue::Big(_)) {
+            if let (Some(x), Some(y)) = (as_big(a), as_big(b)) {
+                return Some(QueryValue::Big(big_op(&x, &y)));
+            }
+            if let (Some(x), Some(y)) = (as_dec(a), as_dec(b)) {
+                return dec_op(x, y).map(QueryValue::Dec);
             }
         }
         let x = as_f64(a)?;
@@ -529,24 +570,68 @@ fn eval_filter_expr(
             let [a, b] = args.as_slice() else {
                 return None;
             };
-            numeric_binop(a, b, |x, y| x.checked_add(y), |x, y| x + y)
+            numeric_binop(
+                a,
+                b,
+                |x, y| x.checked_add(y),
+                |x, y| x + y,
+                |x, y| x.checked_add(y),
+                |x, y| x + y,
+            )
         }
         FilterExprOp::Sub => {
             let [a, b] = args.as_slice() else {
                 return None;
             };
-            numeric_binop(a, b, |x, y| x.checked_sub(y), |x, y| x - y)
+            numeric_binop(
+                a,
+                b,
+                |x, y| x.checked_sub(y),
+                |x, y| x - y,
+                |x, y| x.checked_sub(y),
+                |x, y| x - y,
+            )
         }
         FilterExprOp::Mul => {
             let [a, b] = args.as_slice() else {
                 return None;
             };
-            numeric_binop(a, b, |x, y| x.checked_mul(y), |x, y| x * y)
+            numeric_binop(
+                a,
+                b,
+                |x, y| x.checked_mul(y),
+                |x, y| x * y,
+                |x, y| x.checked_mul(y),
+                |x, y| x * y,
+            )
         }
         FilterExprOp::Div => {
             let [a, b] = args.as_slice() else {
                 return None;
             };
+            if matches!(a, QueryValue::Big(_)) || matches!(b, QueryValue::Big(_)) {
+                if let (Some(x), Some(y)) = (as_big(a), as_big(b)) {
+                    if y == BigInt::from(0) {
+                        return None;
+                    }
+                    // An integer quotient only when nothing is left over; a
+                    // fractional one goes on to the decimal division below.
+                    if &x % &y == BigInt::from(0) {
+                        let q = x / y;
+                        return Some(
+                            q.to_i64()
+                                .map(QueryValue::Int)
+                                .unwrap_or(QueryValue::Big(q)),
+                        );
+                    }
+                }
+                if let (Some(x), Some(y)) = (as_dec(a), as_dec(b)) {
+                    if y.is_zero() {
+                        return None;
+                    }
+                    return x.checked_div(y).map(QueryValue::Dec);
+                }
+            }
             let x = as_f64(a)?;
             let y = as_f64(b)?;
             if y == 0.0 {
@@ -570,6 +655,20 @@ fn eval_filter_expr(
                 // float path, mirroring numeric_binop's overflow-to-float
                 // behaviour for Add/Sub/Mul.
             }
+            if matches!(a, QueryValue::Big(_)) || matches!(b, QueryValue::Big(_)) {
+                if let (Some(x), Some(y)) = (as_big(a), as_big(b)) {
+                    if y == BigInt::from(0) {
+                        return None;
+                    }
+                    return Some(QueryValue::Big(x % y));
+                }
+                if let (Some(x), Some(y)) = (as_dec(a), as_dec(b)) {
+                    if y.is_zero() {
+                        return None;
+                    }
+                    return x.checked_rem(y).map(QueryValue::Dec);
+                }
+            }
             let x = as_f64(a)?;
             let y = as_f64(b)?;
             if y == 0.0 {
@@ -584,6 +683,7 @@ fn eval_filter_expr(
             match a {
                 QueryValue::Int(i) => i.checked_neg().map(QueryValue::Int),
                 QueryValue::F64(f) => Some(QueryValue::F64(-f)),
+                QueryValue::Big(b) => Some(QueryValue::Big(-b)),
                 _ => None,
             }
         }

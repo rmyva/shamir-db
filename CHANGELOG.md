@@ -236,6 +236,13 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- An empty full-text search query now matches nothing in both `and` and `or` modes, not every row with text.
+  Functions (`to_dec`, `to_float`, `try_cast`, math functions) and `$expr` arithmetic now take integers above
+  `i64::MAX` without failing with `type_mismatch`; `$expr` arithmetic on integers and decimals stays exact, while an
+  operand that is a float still makes it approximate, and `to_float` and the float math functions round as before.
+  `percentile` now computes its
+  nearest rank in exact decimal arithmetic instead of overshooting by one on values like `0.07` over 100 rows.
+  Schema `compare` rules now compare integers against floats exactly above 2^53, like query filters (#2912).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

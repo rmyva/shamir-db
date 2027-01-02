@@ -141,3 +141,45 @@ async fn update_touches_no_row() {
         assert_untouched(&tbl, &tx, result);
     }
 }
+
+#[tokio::test]
+async fn delete_with_blank_fts_query_removes_nothing() {
+    let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let tbl = TableManager::create("docs".into(), data, info)
+        .await
+        .unwrap();
+    let body = tbl
+        .interner()
+        .get()
+        .await
+        .unwrap()
+        .touch_ind("body")
+        .unwrap()
+        .into_key();
+    tbl.interner().persist().await.unwrap();
+    for text in ["hello world", "second row"] {
+        let mut row = new_map();
+        row.insert(body.clone(), InnerValue::Str(text.into()));
+        tbl.insert(&InnerValue::Map(row)).await.unwrap();
+    }
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    let op = write::delete("docs")
+        .where_(Filter::Fts {
+            field: field_target(interner, "body"),
+            query: "   ".into(),
+            mode: "and".into(),
+            limit: None,
+        })
+        .build()
+        .unwrap();
+    let mut tx = TxContext::new(TxId::new(1), 0, u64::MAX, IsolationLevel::Snapshot);
+    let result = tbl
+        .execute_delete_tx(&op, &ctx, &mut tx, None, &Actor::System, 0)
+        .await
+        .unwrap();
+    assert_eq!(result.affected, 0);
+    assert_eq!(tbl.count().await.unwrap(), 2);
+}

@@ -88,3 +88,23 @@ fn test_fts_missing_field() {
     let cb = compile_filter(&filter, &interner);
     assert!(!cb.matches(&rec, &ctx));
 }
+
+#[test]
+fn test_fts_empty_query_matches_nothing_in_both_modes() {
+    let interner = Interner::new();
+    let rec = make_body_record(&interner, "Hello World");
+    let refs = empty_refs();
+    let ctx = FilterContext::new(&interner, &refs);
+    for q in ["", "   "] {
+        for m in ["and", "or"] {
+            let filter = Filter::Fts {
+                field: FieldTarget::Source(id_path(&interner, &["body"])),
+                query: q.into(),
+                mode: m.into(),
+                limit: None,
+            };
+            let cb = compile_filter(&filter, &interner);
+            assert!(!cb.matches(&rec, &ctx));
+        }
+    }
+}

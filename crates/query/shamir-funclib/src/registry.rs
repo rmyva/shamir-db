@@ -246,12 +246,15 @@ fn at(args: &[QueryValue], i: usize) -> Result<&QueryValue, ScalarError> {
         .ok_or_else(|| ScalarError::builtin("missing_arg"))
 }
 
-/// Extract an `i64`. Accepts `Int`, `Bool` (0/1), and integral `Dec`/`F64`
-/// (rejects fractional or out-of-range values with `"out_of_range"`).
+/// Extract an `i64`. Accepts `Int`, `Bool` (0/1), `Big`, and integral
+/// `Dec`/`F64` (rejects fractional or out-of-range values with `"out_of_range"`).
 pub fn arg_i64(args: &[QueryValue], i: usize) -> Result<i64, ScalarError> {
     match at(args, i)? {
         QueryValue::Int(n) => Ok(*n),
         QueryValue::Bool(b) => Ok(*b as i64),
+        QueryValue::Big(b) => b
+            .to_i64()
+            .ok_or_else(|| ScalarError::builtin("out_of_range")),
         QueryValue::Dec(d) => {
             if d.fract().is_zero() {
                 d.to_i64()
@@ -282,7 +285,8 @@ pub fn arg_str(args: &[QueryValue], i: usize) -> Result<&str, ScalarError> {
     }
 }
 
-/// Extract an `f64`. Accepts `F64`, `Int`, `Dec` (lossy), and `Bool` (0/1).
+/// Extract an `f64`. Accepts `F64`, `Int`, `Dec` (lossy), `Big` (lossy), and
+/// `Bool` (0/1).
 pub fn arg_f64(args: &[QueryValue], i: usize) -> Result<f64, ScalarError> {
     match at(args, i)? {
         QueryValue::F64(f) => Ok(*f),
@@ -291,11 +295,15 @@ pub fn arg_f64(args: &[QueryValue], i: usize) -> Result<f64, ScalarError> {
         QueryValue::Dec(d) => d
             .to_f64()
             .ok_or_else(|| ScalarError::builtin("out_of_range")),
+        QueryValue::Big(b) => b
+            .to_f64()
+            .ok_or_else(|| ScalarError::builtin("out_of_range")),
         _ => Err(ScalarError::builtin("type_mismatch")),
     }
 }
 
-/// Extract a [`Decimal`]. Accepts `Dec`, `Int`, `Bool` (0/1), and finite `F64`.
+/// Extract a [`Decimal`]. Accepts `Dec`, `Int`, `Big`, `Bool` (0/1), and finite
+/// `F64`.
 pub fn arg_dec(args: &[QueryValue], i: usize) -> Result<Decimal, ScalarError> {
     match at(args, i)? {
         QueryValue::Dec(d) => Ok(*d),
@@ -304,6 +312,10 @@ pub fn arg_dec(args: &[QueryValue], i: usize) -> Result<Decimal, ScalarError> {
         QueryValue::F64(f) => {
             Decimal::from_f64_retain(*f).ok_or_else(|| ScalarError::builtin("out_of_range"))
         }
+        QueryValue::Big(b) => b
+            .to_i128()
+            .and_then(|n| Decimal::try_from_i128_with_scale(n, 0).ok())
+            .ok_or_else(|| ScalarError::builtin("out_of_range")),
         _ => Err(ScalarError::builtin("type_mismatch")),
     }
 }

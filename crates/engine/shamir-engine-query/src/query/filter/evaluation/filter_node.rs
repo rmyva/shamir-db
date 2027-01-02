@@ -747,8 +747,8 @@ impl FilterNode {
                     return indexed.matches(text, *mode_and);
                 }
                 if query_tokens.is_empty() {
-                    // AND over empty set = true; OR over empty set = false.
-                    return *mode_and;
+                    // A query without words matches nothing in both modes.
+                    return false;
                 }
                 // Invert the loop: iterate field words once and probe the
                 // small (1..=N) pre-lowercased query-token slice. Saves a

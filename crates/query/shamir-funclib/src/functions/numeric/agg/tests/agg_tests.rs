@@ -312,6 +312,47 @@ fn percentile_empty() {
     assert_eq!(run("percentile", &[]).unwrap_err().code, "empty");
 }
 
+fn percentile_with(p: f64, values: &[QueryValue]) -> QueryValue {
+    let factory = agg::percentile(p);
+    let mut a = factory();
+    for v in values {
+        a.accumulate(v).unwrap();
+    }
+    a.finalize().unwrap()
+}
+
+fn ints_1_to(n: i64) -> Vec<QueryValue> {
+    (1..=n).map(int).collect()
+}
+
+#[test]
+fn percentile_decimal_rank_avoids_float_rounding() {
+    assert_eq!(percentile_with(0.07, &ints_1_to(100)), int(7));
+    assert_eq!(percentile_with(0.14, &ints_1_to(50)), int(7));
+    assert_eq!(percentile_with(0.28, &ints_1_to(50)), int(14));
+    assert_eq!(percentile_with(0.55, &ints_1_to(100)), int(55));
+    assert_eq!(percentile_with(0.55, &ints_1_to(200)), int(110));
+    assert_eq!(percentile_with(0.56, &ints_1_to(100)), int(56));
+    assert_eq!(percentile_with(0.56, &ints_1_to(200)), int(112));
+}
+
+#[test]
+fn percentile_edges_and_non_exact_rank() {
+    // p = 0.0 -> first element; p = 1.0 -> last element.
+    assert_eq!(percentile_with(0.0, &ints_1_to(10)), int(1));
+    assert_eq!(percentile_with(1.0, &ints_1_to(10)), int(10));
+
+    // n = 1 for all p.
+    let single = [int(42)];
+    assert_eq!(percentile_with(0.0, &single), int(42));
+    assert_eq!(percentile_with(0.5, &single), int(42));
+    assert_eq!(percentile_with(1.0, &single), int(42));
+
+    // Non-exact ranks round up via ceil.
+    assert_eq!(percentile_with(0.5, &ints_1_to(3)), int(2));
+    assert_eq!(percentile_with(0.01, &ints_1_to(3)), int(1));
+}
+
 // ---------------------------------------------------------------------------
 // first / last
 // ---------------------------------------------------------------------------

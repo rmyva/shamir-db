@@ -34,7 +34,7 @@
 
 use crate::query::filter::eval::{compile_filter, resolve_filter_query};
 use crate::query::filter::eval_context::FilterContext;
-use crate::query::filter::{Filter, FilterValue};
+use crate::query::filter::{Filter, FilterExpr, FilterExprOp, FilterValue, FnCall};
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 use shamir_index::base_index::index_keys::build_index_key_from_record;
 use shamir_types::core::interner::Interner;
@@ -44,6 +44,7 @@ use shamir_types::types::value::InnerValue;
 
 use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, id_path};
 use num_bigint::BigInt;
+use rust_decimal::Decimal;
 use shamir_query_types::read::FieldTarget;
 /// Build a raw msgpack map `{ <bin key for `field`>: <uint64 value> }` — the
 /// exact storage shape a non-Rust encoder emits on the wire. Bypasses the
@@ -421,5 +422,133 @@ fn fg1_lit_u64_eq_matches_normal_int_field() {
     assert!(
         node.matches(&record, &ctx),
         "lit_u64(small) must still match a normal Int field"
+    );
+}
+
+/// Regression: `$expr` arithmetic over a `Big` (promoted-u64) field must
+/// use exact integer arithmetic (no f64 rounding through `as_f64`).
+#[test]
+fn big_field_in_expr_arithmetic() {
+    let interner = Interner::new();
+    let refs = empty_refs();
+    let ctx = FilterContext::new(&interner, &refs);
+
+    // `10_000_000_000_000_000_000 + 5` must stay exact, not round via f64.
+    let add_record = tree_big_record(&interner, "n", 10_000_000_000_000_000_000);
+    let add_fv = FilterValue::Expr {
+        expr: FilterExpr::add(vec![
+            FilterValue::FieldRef {
+                path: FieldTarget::Source(id_path(&interner, &["n"])),
+            },
+            FilterValue::Int(5),
+        ]),
+    };
+    assert_eq!(
+        resolve_filter_query(&add_fv, &add_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Big(BigInt::from(
+            10_000_000_000_000_000_005u128
+        )))
+    );
+
+    // `9_223_372_036_854_775_809 % 2` must stay exact, not round via f64.
+    let mod_record = tree_big_record(&interner, "n", 9_223_372_036_854_775_809);
+    let mod_fv = FilterValue::Expr {
+        expr: FilterExpr::new(
+            FilterExprOp::Mod,
+            vec![
+                FilterValue::FieldRef {
+                    path: FieldTarget::Source(id_path(&interner, &["n"])),
+                },
+                FilterValue::Int(2),
+            ],
+        ),
+    };
+    assert_eq!(
+        resolve_filter_query(&mod_fv, &mod_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Big(BigInt::from(
+            1u32
+        )))
+    );
+
+    // `9_232_379_236_109_515_775 / 1025` must divide exactly, not round the
+    // numerator down by 1023 through f64.
+    let div_record = tree_big_record(&interner, "n", 9_232_379_236_109_515_775);
+    let div_fv = FilterValue::Expr {
+        expr: FilterExpr::new(
+            FilterExprOp::Div,
+            vec![
+                FilterValue::FieldRef {
+                    path: FieldTarget::Source(id_path(&interner, &["n"])),
+                },
+                FilterValue::Int(1025),
+            ],
+        ),
+    };
+    assert_eq!(
+        resolve_filter_query(&div_fv, &div_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Int(
+            9_007_199_254_740_991
+        ))
+    );
+
+    // Mixed `Big % Dec`: `9_223_372_036_854_775_809 % Dec(2)` must stay
+    // exact via the Decimal remainder path, not round to 0.0 through f64.
+    let mod_dec_record = tree_big_record(&interner, "n", 9_223_372_036_854_775_809);
+    let mod_dec_fv = FilterValue::Expr {
+        expr: FilterExpr::new(
+            FilterExprOp::Mod,
+            vec![
+                FilterValue::FieldRef {
+                    path: FieldTarget::Source(id_path(&interner, &["n"])),
+                },
+                FilterValue::FnCall {
+                    call: FnCall::complex("math/abs", vec![FilterValue::Int(2)]),
+                },
+            ],
+        ),
+    };
+    assert_eq!(
+        resolve_filter_query(&mod_dec_fv, &mod_dec_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Dec(Decimal::from(
+            1
+        )))
+    );
+
+    // A quotient with a remainder stays fractional with `Big` on either side.
+    let big_over_int_record = tree_big_record(&interner, "n", 10_000_000_000_000_000_000);
+    let big_over_int_fv = FilterValue::Expr {
+        expr: FilterExpr::new(
+            FilterExprOp::Div,
+            vec![
+                FilterValue::FieldRef {
+                    path: FieldTarget::Source(id_path(&interner, &["n"])),
+                },
+                FilterValue::Int(4_000_000_000_000_000_000),
+            ],
+        ),
+    };
+    assert_eq!(
+        resolve_filter_query(&big_over_int_fv, &big_over_int_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Dec(Decimal::new(
+            25, 1
+        )))
+    );
+    let int_over_big_record = tree_big_record(&interner, "n", 9_223_372_036_854_775_808);
+    let int_over_big_fv = FilterValue::Expr {
+        expr: FilterExpr::new(
+            FilterExprOp::Div,
+            vec![
+                FilterValue::Int(4_611_686_018_427_387_904),
+                FilterValue::FieldRef {
+                    path: FieldTarget::Source(id_path(&interner, &["n"])),
+                },
+            ],
+        ),
+    };
+    assert_eq!(
+        resolve_filter_query(&int_over_big_fv, &int_over_big_record, &ctx),
+        Some(shamir_types::types::value::QueryValue::Dec(Decimal::new(
+            5, 1
+        )))
     );
 }

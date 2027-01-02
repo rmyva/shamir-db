@@ -2,7 +2,8 @@
 //! error/edge case per registered function.
 
 use crate::math;
-use crate::registry::{v_bool, v_dec, v_int, ScalarRegistry};
+use crate::registry::{arg_dec, arg_f64, arg_i64, v_bool, v_dec, v_int, ScalarRegistry};
+use num_bigint::BigInt;
 use rust_decimal::Decimal;
 use shamir_types::types::value::QueryValue;
 
@@ -386,6 +387,45 @@ fn tiny_powers_are_not_zero() {
     );
     let x = std::hint::black_box(-100.0_f64);
     assert_eq!(r.call("exp", &[float(x)]).unwrap(), float(x.exp()));
+}
+
+/// `abs` accepts a `Big` above `i64::MAX` via `arg_dec`, not `type_mismatch`.
+#[test]
+fn abs_accepts_big() {
+    let r = reg();
+    let value = QueryValue::Big(BigInt::from(9_223_372_036_854_775_809u64));
+    assert_eq!(r.call("abs", &[value]).unwrap(), dec("9223372036854775809"));
+}
+
+/// `arg_i64`, `arg_f64`, and `arg_dec` coerce `Big` values with range checks.
+#[test]
+fn numeric_extractors_accept_big() {
+    let forty_two = QueryValue::Big(BigInt::from(42u64));
+    assert_eq!(arg_i64(std::slice::from_ref(&forty_two), 0).unwrap(), 42);
+    assert_eq!(arg_f64(std::slice::from_ref(&forty_two), 0).unwrap(), 42.0);
+    assert_eq!(arg_dec(&[forty_two], 0).unwrap(), Decimal::from(42));
+
+    let above_max = QueryValue::Big(BigInt::from(9_223_372_036_854_775_809u64));
+    assert_eq!(
+        arg_dec(std::slice::from_ref(&above_max), 0).unwrap(),
+        Decimal::from_str_exact("9223372036854775809").unwrap()
+    );
+    assert_eq!(
+        arg_f64(std::slice::from_ref(&above_max), 0).unwrap(),
+        9223372036854775809.0
+    );
+    assert_eq!(
+        arg_i64(std::slice::from_ref(&above_max), 0)
+            .unwrap_err()
+            .code,
+        "out_of_range"
+    );
+
+    let huge = QueryValue::Big(BigInt::from(10u128.pow(30)));
+    assert_eq!(
+        arg_dec(std::slice::from_ref(&huge), 0).unwrap_err().code,
+        "out_of_range"
+    );
 }
 
 /// Only a user's own vouched function may back a functional index, so no

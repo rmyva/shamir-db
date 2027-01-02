@@ -157,20 +157,11 @@ fn cast_to_dec(v: &QueryValue) -> Result<QueryValue, ScalarError> {
         QueryValue::F64(f) => Decimal::from_f64_retain(*f)
             .map(v_dec)
             .ok_or_else(|| ScalarError::builtin("cast_failed")),
-        QueryValue::Big(b) => {
-            // Mirror agg::to_dec: i64 first (exact), then f64 fallback (lossy),
-            // then error. BigInt has arbitrary precision so only values that
-            // genuinely don't fit as a Decimal fail here.
-            if let Some(n) = b.to_i64() {
-                Ok(v_dec(Decimal::from(n)))
-            } else if let Some(f) = b.to_f64() {
-                Decimal::from_f64_retain(f)
-                    .map(v_dec)
-                    .ok_or_else(|| ScalarError::builtin("cast_failed"))
-            } else {
-                Err(ScalarError::builtin("cast_failed"))
-            }
-        }
+        QueryValue::Big(b) => b
+            .to_i128()
+            .and_then(|n| Decimal::try_from_i128_with_scale(n, 0).ok())
+            .map(v_dec)
+            .ok_or_else(|| ScalarError::builtin("cast_failed")),
         QueryValue::Str(s) => parse_dec_str(s),
         _ => Err(ScalarError::builtin("cast_failed")),
     }

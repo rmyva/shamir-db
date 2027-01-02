@@ -155,8 +155,10 @@ fn scalar_ordering(a: ScalarRef<'_>, b: ScalarRef<'_>) -> Option<Ordering> {
         (ScalarRef::Null, ScalarRef::Null) => Some(Ordering::Equal),
         (ScalarRef::Bool(x), ScalarRef::Bool(y)) => Some(x.cmp(&y)),
         (ScalarRef::Int(x), ScalarRef::Int(y)) => Some(x.cmp(&y)),
-        (ScalarRef::Int(x), ScalarRef::F64(y)) => (x as f64).partial_cmp(&y),
-        (ScalarRef::F64(x), ScalarRef::Int(y)) => x.partial_cmp(&(y as f64)),
+        (ScalarRef::Int(_), ScalarRef::F64(y)) => scalar_ref_cmp_qv(a, &QueryValue::F64(y)),
+        (ScalarRef::F64(x), ScalarRef::Int(_)) => {
+            scalar_ref_cmp_qv(b, &QueryValue::F64(x)).map(Ordering::reverse)
+        }
         (ScalarRef::F64(x), ScalarRef::F64(y)) => x.partial_cmp(&y),
         (ScalarRef::Str(x), ScalarRef::Str(y)) => Some(x.cmp(y)),
         _ => None,
