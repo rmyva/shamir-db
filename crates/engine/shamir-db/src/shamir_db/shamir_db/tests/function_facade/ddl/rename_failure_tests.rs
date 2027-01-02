@@ -232,3 +232,45 @@ async fn registry_rename_failure_restores_source_and_preserves_host_target() {
     assert_eq!(moved_meta.net_grants, original_meta.net_grants);
     assert!(db.function_meta.get("rename_source").is_none());
 }
+
+#[tokio::test]
+async fn rename_refuses_invalid_destination_name_and_keeps_source() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    create_echo(&db, "rename_source").await;
+    let original_row = stored_row(&db, "rename_source").await;
+    let original_binding = db
+        .functions()
+        .capture("rename_source")
+        .expect("source binding");
+
+    for destination in ["bad\ndest", "a//b"] {
+        let error = db
+            .rename_function("rename_source", destination)
+            .await
+            .expect_err("invalid destination name must fail rename");
+        assert!(
+            matches!(
+                error,
+                DbError::Function(ref message) if message.contains("invalid function name")
+            ),
+            "must report an invalid function name for {destination:?}, got: {error}"
+        );
+    }
+
+    let catalogue = db
+        .system_store()
+        .load_functions()
+        .await
+        .expect("load catalogue after refusals");
+    assert_eq!(catalogue.len(), 1, "only the source row remains");
+    assert_eq!(catalogue[0], original_row, "source row is unchanged");
+    assert_eq!(
+        catalogue[0].get("name").and_then(|value| value.as_str()),
+        Some("rename_source")
+    );
+    assert!(db
+        .functions()
+        .capture("rename_source")
+        .expect("original source binding remains")
+        .same_as(&original_binding));
+}

@@ -1,4 +1,5 @@
 use base64::Engine;
+use shamir_collections::TFxSet;
 use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use shamir_types::types::value::QueryValue;
 
 use super::super::super::{ArtifactKind, FunctionSource, ShamirDb};
 use super::super::db_gateway::InvokeFailure;
-use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD, HOME_DB_FIELD};
+use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD, HOME_DB_FIELD, WRITTEN_BY_FIELD};
 use super::types::{optimize_name, FunctionState};
 #[cfg(test)]
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
@@ -152,6 +153,40 @@ impl ShamirDb {
             .await
     }
 
+    pub(super) fn validate_function_name(name: &str) -> Result<(), DbError> {
+        if name.len() > 512 {
+            return Err(DbError::Function(format!(
+                "invalid function name '{name}': name exceeds 512 characters"
+            )));
+        }
+        for part in name.split('/') {
+            if part.is_empty() {
+                return Err(DbError::Function(format!(
+                    "invalid function name '{name}': empty path component"
+                )));
+            }
+            if part == "." || part == ".." {
+                return Err(DbError::Function(format!(
+                    "invalid function name '{name}': path component must not be '.' or '..'"
+                )));
+            }
+            if part.len() > 128 {
+                return Err(DbError::Function(format!(
+                    "invalid function name '{name}': path component exceeds 128 characters"
+                )));
+            }
+            if !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(DbError::Function(format!(
+                    "invalid function name '{name}': path component contains an invalid character"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::create_function_with_opts_as`] for a function written for the
     /// database `home`: run as its owner, it runs nowhere else. A replacement
     /// without `home` keeps the one the row has.
@@ -163,6 +198,7 @@ impl ShamirDb {
         actor: Actor,
         home: Option<DatabaseIdentity>,
     ) -> DbResult<()> {
+        Self::validate_function_name(name)?;
         self.authorize_access(&actor, &ResourcePath::FunctionNamespace, Action::Create)
             .await
             .map_err(|e| DbError::Function(e.to_string()))?;
@@ -285,6 +321,10 @@ impl ShamirDb {
         if let Some(home) = home {
             m.insert(HOME_DB_FIELD.to_string(), QueryValue::Str(home.to_string()));
         }
+        m.insert(
+            WRITTEN_BY_FIELD.to_string(),
+            QueryValue::Int(actor.to_owner_id() as i64),
+        );
         let mut record = shamir_types::types::value::QueryValue::Map(m);
         let artifact_id = fresh_artifact_id();
         if let QueryValue::Map(ref mut fields) = record {
@@ -495,7 +535,7 @@ impl ShamirDb {
         // Resolve kinds from one catalogue read, avoiding one filtered scan
         // per live function. The listing is O(N + M) for N live functions and
         // M catalogue records.
-        let catalogue = self.system_store.load_functions().await?;
+        let catalogue = self.system_store.load_function_services().await?;
         let mut kinds = shamir_types::types::common::new_map();
         for record in &catalogue {
             if let Some(name) = record.get("name").and_then(|value| value.as_str()) {
@@ -596,8 +636,9 @@ impl ShamirDb {
 
     /// Rename a function folder subtree by rekeying all records whose path is
     /// `from` or prefixed by `from + "/"`, preserving each record's
-    /// `ResourceMeta` (owner / group / mode). Does NOT touch stored functions
-    /// (they live in a flat namespace keyed by name, not by folder path).
+    /// `ResourceMeta` (owner / group / mode). Refused while stored functions
+    /// are still named under `from` (they live in a flat namespace keyed by
+    /// name, not by folder path).
     ///
     /// Guards: `from` must exist; `to` must be free (no record at `to` itself
     /// nor any descendant of `to`). The migration is collected before any
@@ -661,8 +702,30 @@ impl ShamirDb {
             }
         }
 
-        // Collect the migrations up-front: (old_key, new_key, new_record, meta).
+        // Refuse while stored functions are still named under `from`: renaming
+        // only folder rows would strip them of the folder's rights.
         let prefix_with_slash = format!("{}/", from_key);
+        let mut named_under: TFxSet<String> = TFxSet::default();
+        for rec in self.system_store.load_function_services().await? {
+            if let Some(name) = rec.get("name").and_then(|v| v.as_str()) {
+                if name == from_key || name.starts_with(&prefix_with_slash) {
+                    named_under.insert(name.to_string());
+                }
+            }
+        }
+        for name in self.functions.list() {
+            if name == from_key || name.starts_with(&prefix_with_slash) {
+                named_under.insert(name);
+            }
+        }
+        if !named_under.is_empty() {
+            return Err(DbError::Function(format!(
+                "cannot rename function folder '{from_key}': {} function(s) are still named under it",
+                named_under.len()
+            )));
+        }
+
+        // Collect the migrations up-front: (old_key, new_key, new_record, meta).
         let mut migrations: Vec<(String, String, QueryValue, ResourceMeta)> = Vec::new();
         for rec in all {
             let path = match rec.get("path").and_then(|v| v.as_str()) {

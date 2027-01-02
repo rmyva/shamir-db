@@ -115,6 +115,9 @@ impl ShamirDb {
 /// Catalogue field: identity of the database a function was written for.
 pub(super) const HOME_DB_FIELD: &str = "home_db";
 
+/// Catalogue field: owner id of the actor who last wrote the body.
+pub(super) const WRITTEN_BY_FIELD: &str = "written_by";
+
 impl ShamirDb {
     /// `folder/name` is created inside `folder`: the folder must allow it.
     pub(super) async fn authorize_function_folder_create(

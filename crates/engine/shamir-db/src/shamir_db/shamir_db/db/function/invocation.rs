@@ -13,7 +13,7 @@ use crate::shamir_db::shamir_db::{ArtifactKind, ShamirDb};
 use crate::DbError;
 
 use super::super::db_gateway::{FacadeDbGateway, InvokeFailure};
-use super::artifact::artifact_id_from_record;
+use super::artifact::{artifact_id_from_record, WRITTEN_BY_FIELD};
 
 pub(in crate::shamir_db::shamir_db) struct ShamirDbCallResolver {
     shamir: ShamirDb,
@@ -83,6 +83,29 @@ impl ShamirDbCallResolver {
         let owner = ResourceMeta::owner_field(&record).ok_or_else(|| {
             FunctionError::Compute("nested target owner is missing or invalid".into())
         })?;
+        if matches!(meta.security, Security::Invoker) {
+            if let Some(parent_owner) = parent.definer_owner() {
+                if parent_owner != &owner {
+                    return Err(FunctionError::Compute(
+                        "Definer cannot call Invoker function owned by a different actor".into(),
+                    ));
+                }
+                let author = match record.get(WRITTEN_BY_FIELD) {
+                    // A row without `written_by` predates the field (or came through
+                    // the embedded API): read it as written by its own owner.
+                    None => owner.to_owner_id() as i64,
+                    Some(QueryValue::Int(id)) => *id,
+                    // Malformed metadata is not evidence of the owner's authorship.
+                    Some(_) => i64::MIN,
+                };
+                if author != parent_owner.to_owner_id() as i64 {
+                    return Err(FunctionError::Compute(
+                        "Definer cannot call Invoker function last written by a different actor"
+                            .into(),
+                    ));
+                }
+            }
+        }
         let (actor, target_owner_guard) = self
             .shamir
             .authorize_invocation(name, parent.actor(), Some(&record))
@@ -112,15 +135,6 @@ impl ShamirDbCallResolver {
                     "checked target signature is missing or does not match".into(),
                 ));
             }
-        }
-        if matches!(meta.security, Security::Invoker)
-            && parent
-                .definer_owner()
-                .is_some_and(|parent_owner| parent_owner != &owner)
-        {
-            return Err(FunctionError::Compute(
-                "Definer cannot call Invoker function owned by a different actor".into(),
-            ));
         }
         if target_owner_guard.is_some() {
             self.shamir

@@ -105,6 +105,62 @@ async fn function_invocation_reads_metadata_not_large_wasm_payload() {
     assert_eq!(payload_after, payload_before);
 }
 
+#[tokio::test]
+async fn function_listing_reads_no_module_bytes() {
+    let db = ShamirDb::init_memory().await.expect("db");
+    let store = db.system_store();
+    let name = "listed_wasm";
+    let base = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 2)
+            (func (export "shamir_alloc") (param i32) (result i32) i32.const 1024)
+            (data (i32.const 0) "\07")
+            (func (export "shamir_call") (param i32 i32) (result i64) i64.const 1)
+        )"#,
+    )
+    .expect("valid module");
+    let target = 1024 * 1024;
+    let payload_len = target - base.len() - 4;
+    let mut wasm = base;
+    wasm.push(0);
+    encode_uleb(payload_len, &mut wasm);
+    wasm.resize(target, 0);
+    assert_eq!(wasm.len(), target);
+
+    db.create_function_with_opts_as(
+        name,
+        FunctionSource::Wasm(&wasm),
+        CreateFunctionOptions::default(),
+        Actor::System,
+    )
+    .await
+    .expect("create function");
+
+    let before = store.function_catalogue_byte_count();
+    let listed = db.list_functions_with_kind().await.expect("list functions");
+    assert!(listed
+        .iter()
+        .any(|(listed_name, kind)| listed_name == name && *kind == ArtifactKind::Wasm));
+    let listing_bytes = store.function_catalogue_byte_count() - before;
+    assert!(listing_bytes > 0, "metadata read should be counted");
+    assert!(
+        listing_bytes < target / 10,
+        "listing read {listing_bytes} bytes"
+    );
+
+    let before_full = store.function_catalogue_byte_count();
+    store
+        .load_function(name)
+        .await
+        .expect("positive-control full read")
+        .expect("row");
+    let full_bytes = store.function_catalogue_byte_count() - before_full;
+    assert!(
+        full_bytes > target,
+        "full read counted only {full_bytes} bytes"
+    );
+}
+
 fn encode_uleb(mut value: usize, out: &mut Vec<u8>) {
     loop {
         let mut byte = (value & 0x7f) as u8;

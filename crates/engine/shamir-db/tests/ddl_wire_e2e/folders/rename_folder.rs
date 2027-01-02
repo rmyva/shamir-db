@@ -3,10 +3,12 @@
 use shamir_db::engine::repo::repo_types::BoxRepoFactory;
 use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
+use shamir_db::shamir_db::FunctionSource;
 use shamir_db::ShamirDb;
+use shamir_engine::function::{CreateFunctionOptions, Security, Visibility};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_types::access::ResourcePath;
+use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
 use crate::helpers::*;
 use shamir_query_types::read::OpSlot;
@@ -254,5 +256,100 @@ async fn rename_function_folder_destination_descendant_occupied_errors() {
     assert!(
         resp.is_err(),
         "renaming into an occupied subtree must error"
+    );
+}
+
+#[tokio::test]
+async fn rename_function_folder_refused_while_functions_named_under_it() {
+    let db = setup_db().await;
+
+    let mut b = Batch::new();
+    b.id(1);
+    b.create_function_folder("op", ddl::create_function_folder(["payroll"]));
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
+
+    let wasm = accept_wasm();
+    let opts = CreateFunctionOptions {
+        replace: false,
+        visibility: Visibility::Public,
+        security: Security::Invoker,
+        ..CreateFunctionOptions::default()
+    };
+    db.create_function_with_opts_as(
+        "payroll/raise",
+        FunctionSource::Wasm(&wasm),
+        opts,
+        Actor::System,
+    )
+    .await
+    .expect("create payroll/raise");
+
+    db.set_resource_meta(
+        &ResourcePath::FunctionFolder {
+            path: vec!["payroll".into()],
+        },
+        &ResourceMeta {
+            owner: Actor::System,
+            group: None,
+            mode: 0o750,
+        },
+    )
+    .await
+    .unwrap();
+    db.set_resource_meta(
+        &ResourcePath::function("payroll/raise"),
+        &ResourceMeta {
+            owner: Actor::System,
+            group: None,
+            mode: 0o755,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Rename ["payroll"] → ["hr-payroll"] — blocked by the live function.
+    let mut b = Batch::new();
+    b.id(2);
+    b.rename_function_folder(
+        "op",
+        ddl::rename_function_folder(["payroll"], ["hr-payroll"]),
+    );
+    let resp = db
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await;
+    assert!(
+        resp.is_err(),
+        "renaming a folder with functions named under it must error"
+    );
+    let err = resp.unwrap_err().to_string();
+    assert!(
+        err.contains("1 function"),
+        "error should name the blocking function count, got: {}",
+        err
+    );
+
+    // Dropping the function unblocks the rename.
+    db.drop_function("payroll/raise").await.unwrap();
+    let mut b = Batch::new();
+    b.id(3);
+    b.rename_function_folder(
+        "op",
+        ddl::rename_function_folder(["payroll"], ["hr-payroll"]),
+    );
+    db.execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .unwrap();
+    let folders = db.list_function_folders().await.unwrap();
+    assert!(
+        folders.iter().any(|p| p == "hr-payroll"),
+        "'hr-payroll' should be present, got: {:?}",
+        folders
+    );
+    assert!(
+        !folders.iter().any(|p| p == "payroll"),
+        "'payroll' should be gone, got: {:?}",
+        folders
     );
 }

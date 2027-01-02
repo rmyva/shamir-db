@@ -236,6 +236,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- A `definer` procedure calls an `invoker` helper only when the helper's body was last written by the owner of the `definer` procedure; a helper whose body somebody else rewrote is refused instead of running with the owner's rights.
+- Renaming a function folder is refused while functions are still named under it; before, the rename silently stripped them of the folder's protection.
+- `List Functions` reads its answers from memory and no longer loads every stored module body, which could block writers of functions.
+- Function names are checked like database and repository names: every part only letters, digits, `_` and `-`, at most 128 characters and no empty parts, at most 512 characters in all.
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

@@ -18,6 +18,7 @@ impl ShamirDb {
         actor: &Actor,
         function_ddl_guards: (FunctionDdlGuard<'static>, Option<FunctionDdlGuard<'static>>),
     ) -> DbResult<()> {
+        Self::validate_function_name(to)?;
         if self.system_store.load_function(to).await?.is_some() {
             return Err(DbError::Function(format!(
                 "function '{}' already exists",
