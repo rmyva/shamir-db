@@ -65,7 +65,7 @@ use crate::server::lockout::Subnet;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Spec §8 table: 10 auth_init / sec per subnet.
@@ -74,6 +74,10 @@ pub const RATE_LIMIT_AUTH_INIT_PER_SECOND: u32 = 10;
 pub const MAX_TRACKED_SUBNETS: usize = 8192;
 /// A single IPv6 /48 cannot consume more than 1/16 of the global slots.
 const MAX_IPV6_SUBNETS_PER_48: usize = 512;
+/// Shortest gap between two on-demand sweeps of refilled buckets. A refused
+/// admission never scans the table more often than this, so a flood of new
+/// subnets costs at most ten sweeps a second.
+const RECLAIM_MIN_INTERVAL_NS: u64 = ns::SECOND / 10;
 /// Spec §8.6 warmup divisor.
 pub const WARMUP_DIVISOR: u32 = 4;
 /// Spec §8.6 warmup window.
@@ -171,6 +175,8 @@ pub struct InMemoryRateLimiter {
     ipv6_parents: DashMap<[u8; 6], usize, SubnetHasher>,
     /// Includes pending inserts. DashMap publishes the buckets, not this counter.
     tracked: AtomicUsize,
+    /// Time of the last on-demand sweep of refilled buckets; `0` = never.
+    last_reclaim_ns: AtomicU64,
     /// Wall-clock at server-process start. Used to detect warmup window.
     startup_at_ns: u64,
     /// Configured base rate (tokens per second per subnet). Defaults to
@@ -227,6 +233,7 @@ impl InMemoryRateLimiter {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
             ipv6_parents: DashMap::with_hasher(SubnetHasher::default()),
             tracked: AtomicUsize::new(0),
+            last_reclaim_ns: AtomicU64::new(0),
             startup_at_ns,
             rate_per_sec,
             snapshot_sink: None,
@@ -280,6 +287,7 @@ impl InMemoryRateLimiter {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
             ipv6_parents: DashMap::with_hasher(SubnetHasher::default()),
             tracked: AtomicUsize::new(0),
+            last_reclaim_ns: AtomicU64::new(0),
             startup_at_ns,
             rate_per_sec,
             snapshot_sink: Some(sink.clone()),
@@ -373,6 +381,61 @@ impl InMemoryRateLimiter {
         true
     }
 
+    /// Remove every bucket `keep` rejects, keeping both counters consistent.
+    /// Locks a bucket shard and then the /48 shard, as every other path does.
+    fn retain_buckets(&self, mut keep: impl FnMut(&BucketState) -> bool) {
+        let mut removed = 0;
+        self.buckets.retain(|subnet, b| {
+            if keep(b) {
+                return true;
+            }
+            if let Some(key) = Self::ipv6_parent(*subnet) {
+                self.ipv6_parents.remove_if_mut(&key, |_, count| {
+                    *count -= 1;
+                    *count == 0
+                });
+            }
+            removed += 1;
+            false
+        });
+        self.tracked.fetch_sub(removed, Ordering::Relaxed);
+    }
+
+    /// Whether admitting `subnet` would hit the global or the per-/48 limit.
+    /// An unguarded hint: a wrong answer costs one extra sweep or one refusal.
+    fn room_is_short(&self, subnet: Subnet) -> bool {
+        self.tracked.load(Ordering::Relaxed) >= MAX_TRACKED_SUBNETS
+            || Self::ipv6_parent(subnet).is_some_and(|key| {
+                self.ipv6_parents
+                    .get(&key)
+                    .is_some_and(|count| *count >= MAX_IPV6_SUBNETS_PER_48)
+            })
+    }
+
+    /// Forget the buckets that have refilled to full capacity: they limit
+    /// nothing, so dropping them loses no protection. At most one sweep runs
+    /// per [`RECLAIM_MIN_INTERVAL_NS`]; in between, a full table refuses new
+    /// subnets as before. Must be called with no bucket guard held (the sweep
+    /// locks every shard).
+    fn reclaim_refilled(&self, now_ns: u64, rate: u32, capacity: u64) {
+        let prior = self.last_reclaim_ns.load(Ordering::Relaxed);
+        if prior != 0 && now_ns < prior.saturating_add(RECLAIM_MIN_INTERVAL_NS) {
+            return;
+        }
+        if self
+            .last_reclaim_ns
+            .compare_exchange(prior, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.retain_buckets(|b| {
+            let elapsed = now_ns.saturating_sub(b.last_refill_at_ns);
+            let refill = elapsed.saturating_mul(rate as u64);
+            b.micro_tokens.saturating_add(refill) < capacity
+        });
+    }
+
     /// Load buckets from `snapshot`, discarding idle ones and resetting
     /// every surviving bucket's `last_refill_at_ns` to `boot_at_ns` so the
     /// downtime grants no free refill. Idempotent; existing in-memory state
@@ -421,6 +484,10 @@ impl RateLimiter for InMemoryRateLimiter {
     fn check(&self, subnet: Subnet, now_ns: u64) -> RateDecision {
         let rate = self.effective_rate_per_sec(now_ns);
         let capacity = BucketState::capacity_at_rate(rate);
+
+        if self.room_is_short(subnet) && !self.buckets.contains_key(&subnet) {
+            self.reclaim_refilled(now_ns, rate, capacity);
+        }
 
         match self.buckets.entry(subnet) {
             Entry::Occupied(mut entry) => {
@@ -483,21 +550,7 @@ impl RateLimiter for InMemoryRateLimiter {
     fn gc(&self, now_ns: u64) {
         // Drop buckets idle for >5 minutes.
         let cutoff = now_ns.saturating_sub(5 * ns::MINUTE);
-        let mut removed = 0;
-        self.buckets.retain(|subnet, b| {
-            if b.last_refill_at_ns >= cutoff {
-                return true;
-            }
-            if let Some(key) = Self::ipv6_parent(*subnet) {
-                self.ipv6_parents.remove_if_mut(&key, |_, count| {
-                    *count -= 1;
-                    *count == 0
-                });
-            }
-            removed += 1;
-            false
-        });
-        self.tracked.fetch_sub(removed, Ordering::Relaxed);
+        self.retain_buckets(|b| b.last_refill_at_ns >= cutoff);
     }
 }
 

@@ -43,7 +43,7 @@ struct SharedLimits {
 
 impl RestConnectionGate for SharedLimits {
     fn admit(&self, peer: IpAddr) -> Option<RestHeld> {
-        let global = self.global.try_acquire()?;
+        let global = self.global.try_acquire_unauthenticated()?;
         let per_ip = self.per_ip.try_acquire(peer)?;
         Some(Box::new((global, per_ip)))
     }

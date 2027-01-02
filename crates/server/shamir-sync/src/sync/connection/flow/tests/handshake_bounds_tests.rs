@@ -21,7 +21,7 @@ use shamir_connect::frames::key_login::{KeyLoginChallengeFrame, KeyLoginGrantFra
 use shamir_connect::frames::reconnect::{
     ReconnectChallengeFrame, ReconnectProofFrame, ReconnectRequestFrame,
 };
-use shamir_connect::frames::session::listener_profile_name;
+use shamir_connect::frames::session::{listener_profile_name, SessionFrame};
 use shamir_connect::server::family::reconnect::{
     build_reconnect_challenge_transcript, build_reconnect_proof_transcript, ReconnectChallenge,
 };
@@ -30,15 +30,18 @@ use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::access::Actor;
 use zeroize::Zeroizing;
 
+use crate::conn_limiter::ConnLimiter;
 use crate::connection::handle_connection;
+use crate::connection::handle_connection_with_guard;
 use crate::connection::session::dict::DictionaryProvider;
 use crate::framer::{Framer, FramerError};
 
 use super::support::{
-    duplex, enroll_key, expect_close, fixture_binding_profile, key_login, key_login_hello_frame,
-    key_login_proofs_frame, recv_frame, scram_login, scram_scram_up_to_auth_ok, EchoHandler,
-    FixtureCores, PeerFramer, PeerHandle, PeerReader, PeerWriter, AUDIENCE, CREDENTIAL_SEED,
-    FIXTURE_BINDING, FIXTURE_EXPORTER, FIXTURE_PASSWORD, SESSION_SEED,
+    duplex, enroll_key, expect_close, expect_response, fixture_binding_profile, key_login,
+    key_login_hello_frame, key_login_proofs_frame, recv_frame, request_frame, scram_login,
+    scram_scram_up_to_auth_ok, EchoHandler, FixtureCores, PeerFramer, PeerHandle, PeerReader,
+    PeerWriter, AUDIENCE, CREDENTIAL_SEED, FIXTURE_BINDING, FIXTURE_EXPORTER, FIXTURE_PASSWORD,
+    SESSION_SEED,
 };
 
 /// Past every 15 s challenge lifetime.
@@ -431,4 +434,65 @@ async fn large_dictionaries_travel_in_the_grant_only() {
     let granted = scram_login(&mut peer, FIXTURE_PASSWORD.as_bytes()).await;
     assert_eq!(granted.grant.dictionaries.len(), 1);
     assert_eq!(granted.grant.dictionaries[0].entries.len(), 1_000);
+}
+
+#[tokio::test]
+async fn handle_connection_with_guard_promotes_on_login_and_releases_on_failure() {
+    let limiter = ConnLimiter::new(2);
+    assert_eq!(limiter.unauthenticated_cap(), 1);
+    let (cores, _derived) = FixtureCores::open_with_stored_key();
+
+    // Part 1: a failed handshake releases the unauthenticated slot.
+    let guard = limiter.try_acquire_unauthenticated().expect("unauth 1");
+    let (framer, peer) = duplex();
+    let ctx = echo_context(&cores);
+    let failed = tokio::spawn(async move {
+        let mut guard = guard;
+        handle_connection_with_guard(
+            ctx,
+            "127.0.0.1:40000".parse().unwrap(),
+            framer,
+            FIXTURE_EXPORTER,
+            Some(&mut guard),
+        )
+        .await;
+    });
+    drop(peer);
+    failed.await.expect("failed-login task joins");
+    assert_eq!(limiter.active(), 0);
+    assert_eq!(limiter.unauthenticated(), 0);
+
+    // Part 2: a successful login promotes the guard off the unauthenticated
+    // budget while keeping the global slot.
+    let guard = limiter.try_acquire_unauthenticated().expect("unauth 2");
+    let (framer, mut peer) = duplex();
+    let ctx = echo_context(&cores);
+    let logged_in = tokio::spawn(async move {
+        let mut guard = guard;
+        handle_connection_with_guard(
+            ctx,
+            "127.0.0.1:40001".parse().unwrap(),
+            framer,
+            FIXTURE_EXPORTER,
+            Some(&mut guard),
+        )
+        .await;
+    });
+    let grant = scram_login(&mut peer, FIXTURE_PASSWORD.as_bytes()).await;
+    // The request loop starts only after `guard.promote()` runs, so the
+    // answer to one request proves the promotion already happened — no clock
+    // polling.
+    peer.send_frame(request_frame(&grant.grant, &grant.holder, 0, 1, &[0x01]))
+        .await;
+    match expect_response(&mut peer).await {
+        SessionFrame::Response(response) => assert_eq!(response.request_id, Some(1)),
+        other => panic!("expected a response frame, got {other:?}"),
+    }
+    assert_eq!(limiter.unauthenticated(), 0, "guard promoted after login");
+    assert_eq!(limiter.active(), 1);
+    assert!(limiter.try_acquire_unauthenticated().is_some());
+    logged_in.abort();
+    let _ = logged_in.await;
+    assert_eq!(limiter.active(), 0, "aborted task must release its slot");
+    assert_eq!(limiter.unauthenticated(), 0);
 }

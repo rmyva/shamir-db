@@ -15,7 +15,7 @@ pub(super) struct SharedConnectionLimits {
 
 impl JackConnectionGate for SharedConnectionLimits {
     fn admit(&self, peer: IpAddr) -> Option<Box<dyn Send + 'static>> {
-        let global = self.global.try_acquire()?;
+        let global = self.global.try_acquire_unauthenticated()?;
         let per_ip = self.per_ip.try_acquire(peer)?;
         Some(Box::new((global, per_ip)))
     }

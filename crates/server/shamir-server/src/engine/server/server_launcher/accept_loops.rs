@@ -26,8 +26,8 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
-use crate::conn_limiter::{ConnLimiter, PerIpLimiter};
-use crate::connection::{handle_connection, ConnectionContext};
+use crate::conn_limiter::{ConnGuard, ConnLimiter, PerIpLimiter};
+use crate::connection::{handle_connection_with_guard, ConnectionContext};
 use crate::framer::{TcpFramer, WsFramer};
 use crate::observability::ListenerHealth;
 
@@ -73,7 +73,7 @@ pub(super) async fn accept_loop_tcp(
                 // server doesn't waste CPU on TLS for connections we're
                 // about to close. Drop closes the TCP socket immediately
                 // (the `tcp` binding goes out of scope) — kernel sends RST.
-                let guard = match limiter.try_acquire() {
+                let guard = match limiter.try_acquire_unauthenticated() {
                     Some(g) => g,
                     None => {
                         tracing::debug!(
@@ -106,7 +106,7 @@ pub(super) async fn accept_loop_tcp(
                 let ctx = ctx.clone();
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(run_until_cancelled(shutdown.clone(), async move {
-                    let _guard = guard;  // keep alive for the lifetime of this task
+                    let mut guard = guard; // keep alive and promote on login
                     let _per_ip_guard = per_ip_guard;
                     // Bound the TLS handshake — without this a client that
                     // opens a TCP socket and never sends a ClientHello
@@ -139,7 +139,8 @@ pub(super) async fn accept_loop_tcp(
                         }
                     };
                     let framer = TcpFramer::new(tls);
-                    handle_connection(ctx, peer_addr, framer, exporter).await;
+                    handle_connection_with_guard(ctx, peer_addr, framer, exporter, Some(&mut guard))
+                        .await;
                 }));
             }
         }
@@ -177,7 +178,7 @@ pub(super) async fn accept_loop_plain(
                         continue;
                     }
                 };
-                let guard = match limiter.try_acquire() {
+                let guard = match limiter.try_acquire_unauthenticated() {
                     Some(g) => g,
                     None => {
                         tracing::debug!(
@@ -204,10 +205,17 @@ pub(super) async fn accept_loop_plain(
                 let ctx = ctx.clone();
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(run_until_cancelled(shutdown.clone(), async move {
-                    let _guard = guard; // keep alive for the lifetime of this task
+                    let mut guard = guard; // keep alive and promote on login
                     let _per_ip_guard = per_ip_guard;
                     let framer = TcpFramer::new(tcp);
-                    handle_connection(ctx, peer_addr, framer, [0u8; 32]).await;
+                    handle_connection_with_guard(
+                        ctx,
+                        peer_addr,
+                        framer,
+                        [0u8; 32],
+                        Some(&mut guard),
+                    )
+                    .await;
                 }));
             }
         }
@@ -244,7 +252,7 @@ pub(super) async fn accept_loop_ipc(
                         continue;
                     }
                 };
-                let guard = match limiter.try_acquire() {
+                let guard = match limiter.try_acquire_unauthenticated() {
                     Some(g) => g,
                     None => {
                         tracing::debug!(
@@ -269,10 +277,17 @@ pub(super) async fn accept_loop_ipc(
                 let ctx = ctx.clone();
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(run_until_cancelled(shutdown.clone(), async move {
-                    let _guard = guard; // keep alive for the lifetime of this task
+                    let mut guard = guard; // keep alive and promote on login
                     let _per_ip_guard = per_ip_guard;
                     let framer = TcpFramer::new(stream);
-                    handle_connection(ctx, IPC_PEER_ADDR, framer, [0u8; 32]).await;
+                    handle_connection_with_guard(
+                        ctx,
+                        IPC_PEER_ADDR,
+                        framer,
+                        [0u8; 32],
+                        Some(&mut guard),
+                    )
+                    .await;
                 }));
             }
         }
@@ -332,7 +347,7 @@ pub(super) async fn accept_loop_quic(
 ) {
     run_quic_listener(listener, &shutdown, health, |incoming| {
         let peer_addr = incoming.remote_address();
-        let guard = match limiter.try_acquire() {
+        let guard = match limiter.try_acquire_unauthenticated() {
             Some(g) => g,
             None => {
                 tracing::debug!(
@@ -363,9 +378,9 @@ pub(super) async fn accept_loop_quic(
         let origins = origins.clone();
         let tasks = ctx.tasks.clone();
         tasks.spawn(async move {
-            let _guard = guard;
+            let mut guard = guard;
             let _per_ip_guard = per_ip_guard;
-            serve_quic(ctx, incoming, shutdown, origins).await;
+            serve_quic(ctx, incoming, shutdown, origins, &mut guard).await;
         });
     })
     .await;
@@ -427,6 +442,7 @@ async fn serve_quic(
     incoming: QuicIncoming,
     shutdown: tokio_util::sync::CancellationToken,
     origins: Option<Arc<BrowserOriginPolicy>>,
+    guard: &mut ConnGuard,
 ) {
     let peer_addr = incoming.remote_address();
     // One bound for everything up to the first frame.
@@ -454,7 +470,8 @@ async fn serve_quic(
         let served = async {
             match &origins {
                 None => {
-                    serve_quic_stream(ctx, peer_addr, &connection, deadline, &mut delivery).await
+                    serve_quic_stream(ctx, peer_addr, &connection, deadline, &mut delivery, guard)
+                        .await
                 }
                 Some(origins) => {
                     serve_webtransport(
@@ -464,6 +481,7 @@ async fn serve_quic(
                         deadline,
                         origins,
                         &mut delivery,
+                        guard,
                     )
                     .await
                 }
@@ -495,6 +513,7 @@ async fn serve_quic_stream(
     connection: &QuicConnection,
     deadline: Instant,
     delivery: &mut Option<Delivery>,
+    guard: &mut ConnGuard,
 ) {
     let exporter = match connection.exporter() {
         Ok(exporter) => exporter,
@@ -508,7 +527,7 @@ async fn serve_quic_stream(
         Ok(Ok(mut stream)) => {
             *delivery = Some(stream.delivery());
             let framer = quic_framer(stream, connection, deadline);
-            handle_connection(ctx, peer_addr, framer, exporter).await;
+            handle_connection_with_guard(ctx, peer_addr, framer, exporter, Some(guard)).await;
         }
         Ok(Err(e)) => tracing::debug!(?peer_addr, error = %log_text(&e), "quic stream not opened"),
         Err(_) => tracing::debug!(?peer_addr, "quic stream not opened in time"),
@@ -538,6 +557,7 @@ async fn serve_webtransport(
     deadline: Instant,
     origins: &BrowserOriginPolicy,
     delivery: &mut Option<Delivery>,
+    guard: &mut ConnGuard,
 ) {
     let session = open_webtransport(peer_addr, connection, origins);
     match tokio::time::timeout_at(deadline, session).await {
@@ -545,7 +565,14 @@ async fn serve_webtransport(
             *delivery = Some(stream.delivery());
             let ctx = Arc::new(ctx.with_origin(origin));
             let framer = quic_framer(stream, connection, deadline);
-            handle_connection(ctx, peer_addr, framer, BROWSER_CHANNEL_BINDING).await;
+            handle_connection_with_guard(
+                ctx,
+                peer_addr,
+                framer,
+                BROWSER_CHANNEL_BINDING,
+                Some(guard),
+            )
+            .await;
         }
         Ok(Ok(None)) => {}
         Ok(Err(e)) => {
@@ -610,7 +637,7 @@ pub(super) async fn accept_loop_ws_native(
                         continue;
                     }
                 };
-                let guard = match limiter.try_acquire() {
+                let guard = match limiter.try_acquire_unauthenticated() {
                     Some(g) => g,
                     None => {
                         tracing::debug!(
@@ -642,7 +669,7 @@ pub(super) async fn accept_loop_ws_native(
                 };
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(run_until_cancelled(shutdown.clone(), async move {
-                    let _guard = guard;
+                    let mut guard = guard;
                     let _per_ip_guard = per_ip_guard;
                     let tls = match tokio::time::timeout(
                         ctx.auth_init_timeout,
@@ -692,7 +719,8 @@ pub(super) async fn accept_loop_ws_native(
                         }
                     };
                     let framer = WsFramer::with_pre_auth_gate(ws, gate);
-                    handle_connection(ctx, peer_addr, framer, exporter).await;
+                    handle_connection_with_guard(ctx, peer_addr, framer, exporter, Some(&mut guard))
+                        .await;
                 }));
             }
         }
@@ -727,7 +755,7 @@ pub(super) async fn accept_loop_ws_browser(
                         continue;
                     }
                 };
-                let guard = match limiter.try_acquire() {
+                let guard = match limiter.try_acquire_unauthenticated() {
                     Some(g) => g,
                     None => {
                         tracing::debug!(
@@ -759,7 +787,7 @@ pub(super) async fn accept_loop_ws_browser(
                 };
                 let tasks = ctx.tasks.clone();
                 tasks.spawn(run_until_cancelled(shutdown.clone(), async move {
-                    let _guard = guard;
+                    let mut guard = guard;
                     let _per_ip_guard = per_ip_guard;
                     let tls = match tokio::time::timeout(
                         ctx.auth_init_timeout,
@@ -801,11 +829,12 @@ pub(super) async fn accept_loop_ws_browser(
                         }
                     };
                     let framer = WsFramer::with_pre_auth_gate(ws, gate);
-                    handle_connection(
+                    handle_connection_with_guard(
                         Arc::new(ctx.with_origin(origin)),
                         peer_addr,
                         framer,
                         exporter,
+                        Some(&mut guard),
                     ).await;
                 }));
             }

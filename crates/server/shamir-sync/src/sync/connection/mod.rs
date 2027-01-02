@@ -26,9 +26,9 @@ pub(crate) use support::strict_decode;
 pub use flow::request::ConnectionSession;
 #[cfg(test)]
 pub(crate) use handshake::checked_query_version;
-pub use handshake::handle_connection;
 #[cfg(test)]
 pub(crate) use handshake::handshake_budget;
+pub use handshake::{handle_connection, handle_connection_with_guard};
 pub use request_loop::request_loop;
 #[cfg(test)]
 pub(crate) use session::auth_ok_hints;

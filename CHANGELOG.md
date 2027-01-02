@@ -58,6 +58,8 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### Fixed
+- **Connection and rate limits.** IPv6 connection caps now also bound each `/48` prefix (to twice the per-host limit), and unauthenticated connections are capped at half of the global connection limit so silent sockets cannot starve logged-in clients; the pre-auth rate limiter reclaims idle full subnet buckets when its table or `/48` limit is full instead of refusing every new subnet until the five-minute cleanup (#2904).
 - **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
 
 ### Grouped-read output labels

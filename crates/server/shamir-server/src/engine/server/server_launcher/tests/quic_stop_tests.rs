@@ -24,6 +24,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::serve_quic;
+use crate::conn_limiter::ConnLimiter;
 use crate::connection::{ConnTasks, ConnectionContext, SessionSettings};
 use crate::server_meta::ServerMetaStore;
 use crate::user_directory::FjallUserDirectory;
@@ -119,7 +120,15 @@ async fn a_server_that_stops_in_a_handshake_says_so() {
         .expect("waited in vain for the attempt of the client")
         .expect("an attempt");
     let context = context(dir.path(), &shutdown);
-    let mut served = Box::pin(serve_quic(context, incoming, shutdown.clone(), None));
+    let limiter = ConnLimiter::new(0);
+    let mut guard = limiter.try_acquire_unauthenticated().expect("unlimited");
+    let mut served = Box::pin(serve_quic(
+        context,
+        incoming,
+        shutdown.clone(),
+        None,
+        &mut guard,
+    ));
     assert!((&mut served).now_or_never().is_none(), "nothing to stop");
     let client = timeout(PATIENCE, client)
         .await

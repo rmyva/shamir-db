@@ -15,7 +15,7 @@
 //! waiting. The accept loop logs and drops the socket; the attacker's
 //! retries see the same RST until the cap clears.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -24,11 +24,24 @@ use shamir_collections::THasher;
 use shamir_connect::server::lockout::host_of;
 use tokio::sync::Notify;
 
+/// Coarse IPv6 `/48` cap, as a multiple of the per-`/64` cap. Derived rather
+/// than configured: the default per-`/64` cap of 100 gives 200 per `/48`
+/// (20% of the default global cap of 1000 and under 25% of a 10,000 cap).
+const IPV6_PREFIX48_MULTIPLIER: usize = 2;
+
+/// Mask an IPv6 address down to its `/48` prefix.
+fn prefix48_of(v6: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80))
+}
+
 /// Cap-tracker. Cheaply cloneable — wraps an `Arc<AtomicUsize>` and a
 /// fixed maximum.
 #[derive(Debug, Clone)]
 pub struct ConnLimiter {
     active: Arc<AtomicUsize>,
+    /// Connections holding a guard that has not yet been promoted by
+    /// [`ConnGuard::promote`] (i.e. still unauthenticated).
+    unauthenticated: Arc<AtomicUsize>,
     cap: usize,
     /// Every connection that holds a guard, counted even when `cap == 0`
     /// (unlimited), so shutdown can wait for the last connection to end.
@@ -51,6 +64,7 @@ impl ConnLimiter {
     pub fn new(cap: usize) -> Self {
         Self {
             active: Arc::new(AtomicUsize::new(0)),
+            unauthenticated: Arc::new(AtomicUsize::new(0)),
             cap,
             live: Arc::new(LiveConnections::default()),
         }
@@ -73,6 +87,7 @@ impl ConnLimiter {
             return Some(ConnGuard {
                 limiter: self.clone(),
                 active: false,
+                unauthenticated: false,
             });
         }
         let prev = self.active.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +108,77 @@ impl ConnLimiter {
             Some(ConnGuard {
                 limiter: self.clone(),
                 active: true,
+                unauthenticated: false,
             })
+        }
+    }
+
+    /// Try to reserve a slot for one new connection that has not yet
+    /// authenticated. Unauthenticated connections are capped at
+    /// [`Self::unauthenticated_cap`] so silent pre-login sockets cannot
+    /// starve logged-in clients of the global budget. The guard must be
+    /// promoted via [`ConnGuard::promote`] once authentication succeeds;
+    /// if it is dropped first, both the unauthenticated slot and the global
+    /// slot are released.
+    pub fn try_acquire_unauthenticated(&self) -> Option<ConnGuard> {
+        if self.cap == 0 {
+            // No cap configured — same no-op semantics as `try_acquire`.
+            self.live.count.fetch_add(1, Ordering::AcqRel);
+            return Some(ConnGuard {
+                limiter: self.clone(),
+                active: false,
+                unauthenticated: false,
+            });
+        }
+        let unauth_cap = self.unauthenticated_cap();
+        let prev_unauth = self.unauthenticated.fetch_add(1, Ordering::Relaxed);
+        if prev_unauth >= unauth_cap {
+            self.unauthenticated.fetch_sub(1, Ordering::Relaxed);
+            let refused = self.live.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused.is_power_of_two() {
+                tracing::warn!(
+                    cap = unauth_cap,
+                    refused,
+                    "max unauthenticated connections reached, refusing connections"
+                );
+            }
+            return None;
+        }
+        let prev = self.active.fetch_add(1, Ordering::Relaxed);
+        if prev >= self.cap {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            self.unauthenticated.fetch_sub(1, Ordering::Relaxed);
+            let refused = self.live.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused.is_power_of_two() {
+                tracing::warn!(
+                    cap = self.cap,
+                    refused,
+                    "max_active_connections reached, refusing connections"
+                );
+            }
+            return None;
+        }
+        self.live.count.fetch_add(1, Ordering::AcqRel);
+        Some(ConnGuard {
+            limiter: self.clone(),
+            active: true,
+            unauthenticated: true,
+        })
+    }
+
+    /// Current count of unauthenticated connections. Cheap atomic load.
+    pub fn unauthenticated(&self) -> usize {
+        self.unauthenticated.load(Ordering::Relaxed)
+    }
+
+    /// Cap on unauthenticated connections derived from the global cap:
+    /// `0` when the global cap is unlimited, otherwise half (minimum 1),
+    /// leaving at least half the places for authenticated connections.
+    pub fn unauthenticated_cap(&self) -> usize {
+        if self.cap == 0 {
+            0
+        } else {
+            (self.cap / 2).max(1)
         }
     }
 
@@ -152,10 +237,26 @@ impl ConnLimiter {
 pub struct ConnGuard {
     limiter: ConnLimiter,
     active: bool,
+    /// True while this guard still counts against the unauthenticated cap.
+    unauthenticated: bool,
+}
+
+impl ConnGuard {
+    /// Mark this connection as authenticated, freeing its slot under the
+    /// unauthenticated cap. The global slot stays held. Idempotent.
+    pub fn promote(&mut self) {
+        if self.unauthenticated {
+            self.unauthenticated = false;
+            self.limiter.unauthenticated.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        if self.unauthenticated {
+            self.limiter.unauthenticated.fetch_sub(1, Ordering::Relaxed);
+        }
         if self.active {
             self.limiter.active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -207,6 +308,7 @@ impl Drop for ConnGuard {
 #[derive(Debug, Clone)]
 pub struct PerIpLimiter {
     counts: Arc<DashMap<IpAddr, AtomicUsize, THasher>>,
+    prefix48_counts: Arc<DashMap<Ipv6Addr, AtomicUsize, THasher>>,
     cap: usize,
     live: Arc<LiveConnections>,
 }
@@ -219,6 +321,7 @@ impl PerIpLimiter {
     pub fn new(cap: usize) -> Self {
         Self {
             counts: Arc::new(DashMap::with_hasher(THasher::default())),
+            prefix48_counts: Arc::new(DashMap::with_hasher(THasher::default())),
             cap,
             live: Arc::new(LiveConnections::default()),
         }
@@ -246,6 +349,7 @@ impl PerIpLimiter {
             return Some(PerIpGuard {
                 limiter: self.clone(),
                 ip: None,
+                prefix48: None,
             });
         }
         let ip = host_of(ip);
@@ -285,10 +389,56 @@ impl PerIpLimiter {
                 Err(actual) => current = actual,
             }
         }
+        // The host slot is taken; release the shard guard before touching
+        // the coarser map so the two locks are never nested.
+        drop(entry);
+
+        if let IpAddr::V6(v6) = ip {
+            let prefix48 = prefix48_of(v6);
+            let prefix_cap = self.ipv6_prefix48_cap();
+            let prefix_entry = self
+                .prefix48_counts
+                .entry(prefix48)
+                .or_insert_with(|| AtomicUsize::new(0));
+            let prefix_counter = prefix_entry.value();
+            let mut current = prefix_counter.load(Ordering::Relaxed);
+            loop {
+                if current >= prefix_cap {
+                    let refused = self.live.rejected_per_ip.fetch_add(1, Ordering::Relaxed) + 1;
+                    if refused.is_power_of_two() {
+                        tracing::warn!(
+                            %prefix48,
+                            cap = prefix_cap,
+                            refused,
+                            "max_active_connections_per_ip reached for IPv6 /48 prefix, \
+                             refusing connections"
+                        );
+                    }
+                    drop(prefix_entry);
+                    self.release_host(ip);
+                    return None;
+                }
+                match prefix_counter.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+            return Some(PerIpGuard {
+                limiter: self.clone(),
+                ip: Some(ip),
+                prefix48: Some(prefix48),
+            });
+        }
 
         Some(PerIpGuard {
             limiter: self.clone(),
             ip: Some(ip),
+            prefix48: None,
         })
     }
 
@@ -309,10 +459,32 @@ impl PerIpLimiter {
         self.cap
     }
 
+    /// Coarse cap for one IPv6 `/48` prefix, as a multiple of the per-host
+    /// cap (or 0 if unlimited).
+    pub fn ipv6_prefix48_cap(&self) -> usize {
+        self.cap.saturating_mul(IPV6_PREFIX48_MULTIPLIER)
+    }
+
+    /// Current count of active connections in the IPv6 `/48` prefix of `ip`
+    /// (0 if unlimited, IPv4, or the prefix has never been seen).
+    pub fn active_prefix48(&self, ip: IpAddr) -> usize {
+        if self.cap == 0 {
+            return 0;
+        }
+        match host_of(ip) {
+            IpAddr::V6(v6) => self
+                .prefix48_counts
+                .get(&prefix48_of(v6))
+                .map(|e| e.value().load(Ordering::Relaxed))
+                .unwrap_or(0),
+            IpAddr::V4(_) => 0,
+        }
+    }
+
     /// Decrement the per-IP counter, and prune the map entry if it falls
     /// back to 0 — keeps the map bounded across distinct historical IPs.
     /// Called by `PerIpGuard::drop`.
-    fn release(&self, ip: IpAddr) {
+    fn release_host(&self, ip: IpAddr) {
         // `entry()` gives us a write lock on the shard; we decrement and
         // remove-if-zero atomically with respect to other callers on the
         // SAME IP. A concurrent `try_acquire` for this IP that arrived
@@ -333,6 +505,20 @@ impl PerIpLimiter {
             }
         }
     }
+
+    /// Decrement the `/48` prefix counter, and prune the map entry if it
+    /// falls back to 0. Called by `PerIpGuard::drop`.
+    fn release_prefix48(&self, prefix48: Ipv6Addr) {
+        if let Some(mut entry) = self.prefix48_counts.get_mut(&prefix48) {
+            let counter = entry.value_mut();
+            let prev = counter.fetch_sub(1, Ordering::Relaxed);
+            if prev <= 1 {
+                drop(entry);
+                self.prefix48_counts
+                    .remove_if(&prefix48, |_, v| v.load(Ordering::Relaxed) == 0);
+            }
+        }
+    }
 }
 
 /// RAII guard for one occupied per-IP connection slot. `Drop` decrements
@@ -342,12 +528,16 @@ impl PerIpLimiter {
 pub struct PerIpGuard {
     limiter: PerIpLimiter,
     ip: Option<IpAddr>,
+    prefix48: Option<Ipv6Addr>,
 }
 
 impl Drop for PerIpGuard {
     fn drop(&mut self) {
+        if let Some(prefix48) = self.prefix48 {
+            self.limiter.release_prefix48(prefix48);
+        }
         if let Some(ip) = self.ip {
-            self.limiter.release(ip);
+            self.limiter.release_host(ip);
         }
     }
 }

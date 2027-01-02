@@ -22,6 +22,7 @@ use shamir_connect::server::handshake::{
 use shamir_connect::server::lockout::subnet_of;
 use shamir_connect::server::rate_limit::RateDecision;
 
+use crate::conn_limiter::ConnGuard;
 use crate::framer::Framer;
 
 use super::flow::first_frame::{classify_first_frame, FirstFrameKind};
@@ -159,8 +160,22 @@ pub(super) enum HandshakeError {
 pub async fn handle_connection<F>(
     ctx: Arc<ConnectionContext>,
     peer_addr: SocketAddr,
+    framer: F,
+    exporter: [u8; 32],
+) where
+    F: Framer,
+{
+    handle_connection_with_guard(ctx, peer_addr, framer, exporter, None).await;
+}
+
+/// [`handle_connection`] variant that promotes the connection's guard from
+/// unauthenticated to authenticated once login succeeds.
+pub async fn handle_connection_with_guard<F>(
+    ctx: Arc<ConnectionContext>,
+    peer_addr: SocketAddr,
     mut framer: F,
     exporter: [u8; 32],
+    conn_guard: Option<&mut ConnGuard>,
 ) where
     F: Framer,
 {
@@ -286,6 +301,9 @@ pub async fn handle_connection<F>(
                 tokio::time::sleep(pad).await;
             }
             record_auth_attempt(AUTH_ATTEMPT_SUCCESS);
+            if let Some(guard) = conn_guard {
+                guard.promote();
+            }
             // Split the framer into directional halves — the duplex request
             // loop (M1) drives reading and writing from independent tasks.
             let (reader, writer) = framer.split();

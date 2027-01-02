@@ -180,7 +180,7 @@ fn new_subnet_admission_is_bounded_and_existing_subnets_still_refill() {
 }
 
 #[test]
-fn snapshot_restore_is_capped_and_gc_reopens_admission() {
+fn snapshot_restore_is_capped_and_refilled_entries_reopen_admission() {
     let now = 10 * ns::MINUTE;
     let empty = BucketState {
         micro_tokens: 0,
@@ -200,15 +200,19 @@ fn snapshot_restore_is_capped_and_gc_reopens_admission() {
         restored.check(ipv6_prefix(MAX_TRACKED_SUBNETS - 1), now),
         RateDecision::RateLimited { .. }
     ));
+    // GC keeps an entry idle for exactly five minutes; by then every
+    // depleted bucket has refilled, so a new subnet reclaims them.
     let boundary = now + 5 * ns::MINUTE;
     restored.gc(boundary);
-    assert!(matches!(
-        restored.check(s(1), boundary),
-        RateDecision::RateLimited { .. }
-    ));
-    restored.gc(boundary + 1);
+    assert_eq!(restored.tracked_subnets(), MAX_TRACKED_SUBNETS);
+    assert_eq!(restored.check(s(1), boundary), RateDecision::Allowed);
+    assert_eq!(restored.tracked_subnets(), 1);
+    restored.gc(boundary + 5 * ns::MINUTE + 1);
     assert_eq!(restored.tracked_subnets(), 0);
-    assert_eq!(restored.check(s(1), boundary + 1), RateDecision::Allowed);
+    assert_eq!(
+        restored.check(s(1), boundary + 5 * ns::MINUTE + 1),
+        RateDecision::Allowed
+    );
 }
 
 #[test]
@@ -605,4 +609,172 @@ fn rv_connect_064f9fe7_zero_rate_rejected() {
     // Bucket math is well-defined: capacity > cost, first request allowed.
     assert_eq!(r.check(s(9), now), RateDecision::Allowed);
     assert_eq!(r.check(s(9), now), RateDecision::Allowed);
+}
+
+fn fill_global_table(limiter: &InMemoryRateLimiter, now: u64) {
+    for id in 0..MAX_TRACKED_SUBNETS {
+        assert_eq!(limiter.check(ipv6_prefix(id), now), RateDecision::Allowed);
+    }
+    assert_eq!(limiter.tracked_subnets(), MAX_TRACKED_SUBNETS);
+}
+
+#[test]
+fn refilled_entries_are_reclaimed_to_admit_a_new_subnet() {
+    let limiter = InMemoryRateLimiter::new(0);
+    let now = WARMUP_WINDOW_NS + 1;
+    fill_global_table(&limiter, now);
+    assert!(matches!(
+        limiter.check(s(1), now),
+        RateDecision::RateLimited { .. }
+    ));
+
+    // One second at 10/s refills the one consumed token of every bucket, far
+    // before the five-minute cleanup.
+    let later = now + ns::SECOND;
+    assert_eq!(limiter.check(s(1), later), RateDecision::Allowed);
+    assert_eq!(limiter.tracked_subnets(), 1);
+    let snap = limiter.snapshot();
+    assert_eq!(snap.buckets.len(), 1);
+    assert_eq!(snap.buckets[0].0, s(1));
+}
+
+#[test]
+fn entries_that_still_limit_are_not_reclaimed() {
+    // At 1/s a bucket needs a full second to refill its one token.
+    let limiter = InMemoryRateLimiter::with_rate(0, 1);
+    let now = WARMUP_WINDOW_NS + 1;
+    fill_global_table(&limiter, now);
+    assert!(matches!(
+        limiter.check(s(1), now),
+        RateDecision::RateLimited { .. }
+    ));
+
+    // A sweep is allowed by now (200 ms after the last), but no bucket is full.
+    let soon = now + ns::SECOND / 5;
+    assert!(matches!(
+        limiter.check(s(1), soon),
+        RateDecision::RateLimited { .. }
+    ));
+    assert_eq!(limiter.tracked_subnets(), MAX_TRACKED_SUBNETS);
+    assert_eq!(limiter.snapshot().buckets.len(), MAX_TRACKED_SUBNETS);
+}
+
+#[test]
+fn a_sweep_keeps_the_entries_that_still_limit_among_many_refilled_ones() {
+    let limiter = InMemoryRateLimiter::new(0);
+    let now = WARMUP_WINDOW_NS + 1;
+    fill_global_table(&limiter, now);
+
+    // The first 300 buckets (more than any bounded probe would look at) are
+    // drained a second later; the other 7,892 have long refilled.
+    let later = now + ns::SECOND;
+    let drained = 300;
+    for id in 0..drained {
+        for _ in 0..RATE_LIMIT_AUTH_INIT_PER_SECOND {
+            assert_eq!(limiter.check(ipv6_prefix(id), later), RateDecision::Allowed);
+        }
+    }
+    assert_eq!(limiter.check(s(1), later), RateDecision::Allowed);
+    assert_eq!(limiter.tracked_subnets(), drained + 1);
+    assert_eq!(limiter.snapshot().buckets.len(), drained + 1);
+    for id in [0, drained - 1] {
+        assert!(matches!(
+            limiter.check(ipv6_prefix(id), later),
+            RateDecision::RateLimited { .. }
+        ));
+    }
+}
+
+#[test]
+fn sweeps_of_a_full_table_are_at_most_ten_a_second() {
+    // At 1000/s a bucket refills in a millisecond, so a sweep could free every
+    // entry at once; the refusal right after a sweep must not scan again.
+    let limiter = InMemoryRateLimiter::with_rate(0, 1000);
+    let now = WARMUP_WINDOW_NS + 1;
+    fill_global_table(&limiter, now);
+    assert!(matches!(
+        limiter.check(s(1), now),
+        RateDecision::RateLimited { .. }
+    ));
+    assert!(matches!(
+        limiter.check(s(1), now + ns::SECOND / 500),
+        RateDecision::RateLimited { .. }
+    ));
+    assert_eq!(limiter.tracked_subnets(), MAX_TRACKED_SUBNETS);
+    assert_eq!(
+        limiter.check(s(1), now + ns::SECOND / 10),
+        RateDecision::Allowed
+    );
+    assert_eq!(limiter.tracked_subnets(), 1);
+}
+
+#[test]
+fn a_full_ipv6_parent_reclaims_its_refilled_children_and_keeps_its_counter() {
+    let limiter = InMemoryRateLimiter::new(0);
+    let now = WARMUP_WINDOW_NS;
+    for id in 0..512 {
+        assert_eq!(limiter.check(sibling(id), now), RateDecision::Allowed);
+    }
+    assert!(matches!(
+        limiter.check(sibling(512), now),
+        RateDecision::RateLimited { .. }
+    ));
+    assert_eq!(limiter.tracked_subnets(), 512);
+
+    let later = now + ns::SECOND;
+    assert_eq!(limiter.check(sibling(512), later), RateDecision::Allowed);
+    assert_eq!(limiter.tracked_subnets(), 1);
+
+    // The /48 counter was lowered with the sweep: 511 more children fit, the
+    // next one does not.
+    for id in 513..1024 {
+        assert_eq!(limiter.check(sibling(id), later), RateDecision::Allowed);
+    }
+    assert_eq!(limiter.tracked_subnets(), 512);
+    assert!(matches!(
+        limiter.check(sibling(1024), later),
+        RateDecision::RateLimited { .. }
+    ));
+    assert_eq!(limiter.snapshot().buckets.len(), 512);
+
+    // A cleanup after everything expired leaves no counter behind.
+    limiter.gc(later + 5 * ns::MINUTE + 1);
+    assert_eq!(limiter.tracked_subnets(), 0);
+    for id in 0..512 {
+        assert_eq!(
+            limiter.check(sibling(id), later + 6 * ns::MINUTE),
+            RateDecision::Allowed
+        );
+    }
+}
+
+#[test]
+fn concurrent_admissions_into_a_refilled_full_table_keep_the_counters_exact() {
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 64;
+    let limiter = Arc::new(InMemoryRateLimiter::new(0));
+    let now = WARMUP_WINDOW_NS + 1;
+    fill_global_table(&limiter, now);
+    let later = now + ns::SECOND;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let limiter = Arc::clone(&limiter);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                (0..PER_THREAD)
+                    .filter(|i| {
+                        let id = MAX_TRACKED_SUBNETS + t * PER_THREAD + i;
+                        limiter.check(ipv6_prefix(id), later) == RateDecision::Allowed
+                    })
+                    .count()
+            })
+        })
+        .collect();
+    let allowed: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    // The thread whose sweep ran always admits its own subnet.
+    assert!(allowed >= 1);
+    assert!(limiter.tracked_subnets() <= MAX_TRACKED_SUBNETS);
+    assert_eq!(limiter.tracked_subnets(), limiter.snapshot().buckets.len());
 }

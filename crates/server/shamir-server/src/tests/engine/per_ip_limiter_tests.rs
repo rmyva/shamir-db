@@ -141,3 +141,32 @@ fn an_ipv4_mapped_address_is_the_ipv4_host() {
     drop(mapped);
     assert_eq!(l.active(ip("192.0.2.1")), 0);
 }
+
+#[test]
+fn ten_ipv6_64_subnets_in_one_56_share_coarse_prefix_limit() {
+    let l = PerIpLimiter::new(1);
+    assert_eq!(l.ipv6_prefix48_cap(), 2);
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+    let a1 = l.try_acquire(ip("2001:db8:1:0::1")).expect("a1");
+    let b1 = l.try_acquire(ip("2001:db8:1:1::1")).expect("b1");
+
+    assert_eq!(l.active_prefix48(ip("2001:db8:1:2::1")), 2);
+    for subnet in 2..10 {
+        assert!(
+            l.try_acquire(ip(&format!("2001:db8:1:{subnet}::1")))
+                .is_none(),
+            "a 3rd /64 in the same /56 / /48 must be refused"
+        );
+    }
+
+    let other = l.try_acquire(ip("2001:db8:2:0::1")).expect("different /48");
+
+    drop(a1);
+    assert_eq!(l.active_prefix48(ip("2001:db8:1:2::1")), 1);
+    let after_release = l.try_acquire(ip("2001:db8:1:9::1")).expect("after release");
+
+    drop((b1, other, after_release));
+    assert_eq!(l.active_prefix48(ip("2001:db8:1:2::1")), 0);
+    assert_eq!(l.active(ip("2001:db8:1:0::1")), 0);
+}

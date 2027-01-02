@@ -354,6 +354,7 @@ pub struct ConnectionSecurity {
     /// listeners. Reached → server closes the new TCP socket immediately
     /// (TCP RST, no TLS handshake) so an attacker can't waste server CPU
     /// on TLS for connections that won't be served. Default 1000.
+    /// Unauthenticated connections are also capped at half this value (min 1).
     #[serde(default = "default_max_active_connections")]
     pub max_active_connections: usize,
     /// Per-source-IP cap on simultaneously-active connections. Default
@@ -361,8 +362,10 @@ pub struct ConnectionSecurity {
     /// global cap — without this, one IP can occupy the entire
     /// `max_active_connections` budget with slow-loris sockets and starve
     /// every legitimate client (audit §2a / top-5 #4). `0` = no per-IP
-    /// limit (mirrors `max_active_connections`'s convention). One IPv6 `/64`
-    /// is one address.
+    /// limit (mirrors `max_active_connections`'s convention). One IPv4 or
+    /// IPv6 `/64` is one host; an IPv6 `/48` is also capped at 2× this value.
+    /// Clients behind a NAT or routed `/64` share a count. The `/48` cap
+    /// defaults to 200.
     #[serde(default = "default_max_active_connections_per_ip")]
     pub max_active_connections_per_ip: usize,
 }

@@ -103,3 +103,39 @@ async fn wait_idle_resolves_only_after_the_last_guard_drops() {
         .expect("wait_idle must resolve after the last guard")
         .expect("waiter task");
 }
+
+#[test]
+fn unauthenticated_cap_refuses_new_silent_connections_and_lets_authenticated_through() {
+    let l = ConnLimiter::new(4);
+    assert_eq!(l.unauthenticated_cap(), 2);
+    let mut g1 = l.try_acquire_unauthenticated().expect("1st unauth");
+    let g2 = l.try_acquire_unauthenticated().expect("2nd unauth");
+    assert_eq!(l.unauthenticated(), 2);
+    assert!(
+        l.try_acquire_unauthenticated().is_none(),
+        "3rd unauth must be refused"
+    );
+    g1.promote();
+    assert_eq!(l.unauthenticated(), 1);
+    assert_eq!(l.active(), 2);
+    let g3 = l
+        .try_acquire_unauthenticated()
+        .expect("unauth slot freed after login");
+    assert_eq!(l.unauthenticated(), 2);
+    assert_eq!(l.active(), 3);
+    drop((g1, g2, g3));
+    assert_eq!(l.active(), 0);
+    assert_eq!(l.unauthenticated(), 0);
+}
+
+#[test]
+fn unauthenticated_guard_releases_both_counters_on_drop() {
+    let l = ConnLimiter::new(2);
+    {
+        let _g = l.try_acquire_unauthenticated().expect("unauth");
+        assert_eq!(l.active(), 1);
+        assert_eq!(l.unauthenticated(), 1);
+    }
+    assert_eq!(l.active(), 0);
+    assert_eq!(l.unauthenticated(), 0);
+}
