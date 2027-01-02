@@ -2,7 +2,7 @@
 //! ones, ended like the session of any other client.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use scc::hash_index::Entry;
@@ -31,6 +31,15 @@ use super::{AdmittedRequest, KeyHolder};
 
 /// Networks one session is told to be used from; further ones are not recorded.
 const MAX_NETWORKS: usize = 16;
+/// One-second session-opening budgets. The per-key cap keeps one faulty client
+/// from spending the subnet allowance.
+/// The per-key limit is independent of the auth-init limit for other transports.
+const MAX_KEY_OPENINGS_PER_SECOND: usize = 2;
+/// Per-subnet opening budget on JACK, limiting a burst of idle clients. No TCP
+/// auth-init limit is shared here.
+const MAX_SUBNET_OPENINGS_PER_SECOND: usize = 50;
+/// Key-use state is a small, sweepable cache, not an unbounded history of key ids.
+const MAX_KEY_USE_STATES: usize = 4096;
 
 /// The session a key has now.
 pub(super) struct KeySession {
@@ -94,30 +103,50 @@ pub(in crate::engine::server::jack) enum SessionRefusal {
     TooManyRequests,
     /// The session used up its request rate.
     RateLimited,
+    /// The key used up its session-opening budget.
+    KeyOpeningRateLimited,
+    /// The subnet used up its session-opening budget.
+    SubnetRateLimited,
     /// No clock or no random numbers.
     Unavailable,
 }
 
 impl SessionRefusal {
-    /// The word of the audit log for a login that failed; `None` for a refusal
-    /// of the request alone.
     fn failed_login(self) -> Option<&'static str> {
         match self {
             Self::NotAdmitted => Some("not_admitted"),
             Self::SessionLimit => Some("session_limit"),
-            Self::TooManyRequests | Self::RateLimited | Self::Unavailable => None,
+            Self::TooManyRequests
+            | Self::RateLimited
+            | Self::KeyOpeningRateLimited
+            | Self::SubnetRateLimited
+            | Self::Unavailable => None,
         }
     }
 }
 
-/// A session just opened, with what the audit log is told of it.
 struct Opening {
     entry: Arc<KeySession>,
     user: String,
     evicted: Vec<SessionIdentity>,
 }
 
-/// What a request finds at the session it wants to use.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum OpeningKey {
+    Key(String),
+    Subnet(Subnet),
+}
+
+struct OpeningWindow {
+    window_ns: u64,
+    openings: usize,
+}
+
+struct OpeningReservation {
+    key_window: u64,
+    subnet_window: u64,
+}
+
 enum Entrance {
     Admitted(AdmittedRequest),
     Ended,
@@ -134,8 +163,23 @@ pub(in crate::engine::server::jack) struct KeySessions {
     idle_limit_ns: u64,
     by_key: HashIndex<String, Arc<KeySession>, THasher>,
     open: AtomicUsize,
-    /// When a refused login of a key was last written to the audit log.
     refused_ns: HashMap<String, u64, THasher>,
+    /// Fixed one-second opening limits, per key id and per subnet.
+    opening_limits: HashMap<OpeningKey, OpeningWindow, THasher>,
+    /// At most one in-flight usage stamp per key, throttled for a minute.
+    key_use: HashMap<String, Arc<KeyUseState>, THasher>,
+    key_use_count: AtomicUsize,
+    #[cfg(test)]
+    stamp_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    stamp_block: parking_lot::Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
+    #[cfg(test)]
+    fixed_now_ns: AtomicU64,
+}
+
+struct KeyUseState {
+    last_attempt_ns: AtomicU64,
+    in_flight: AtomicBool,
 }
 
 impl KeySessions {
@@ -151,22 +195,35 @@ impl KeySessions {
             by_key: HashIndex::with_hasher(THasher::default()),
             open: AtomicUsize::new(0),
             refused_ns: HashMap::with_hasher(THasher::default()),
+            opening_limits: HashMap::with_hasher(THasher::default()),
+            key_use: HashMap::with_hasher(THasher::default()),
+            key_use_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            stamp_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            stamp_block: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fixed_now_ns: AtomicU64::new(0),
         }
     }
 
-    /// Admit one request of `key_id` from `peer` to the session of the key,
-    /// opening one when there is none.
     pub(in crate::engine::server::jack) fn admit(
         &self,
         key_id: &str,
         holder: &KeyHolder,
         peer: IpAddr,
     ) -> Result<AdmittedRequest, SessionRefusal> {
+        #[cfg(test)]
+        {
+            let fixed_now_ns = self.fixed_now_ns.load(Ordering::Acquire);
+            if fixed_now_ns != 0 {
+                return self.admit_at(key_id, holder, peer, fixed_now_ns);
+            }
+        }
         let now = UnixNanos::try_now().map_err(|_| SessionRefusal::Unavailable)?;
         self.admit_at(key_id, holder, peer, now.0)
     }
 
-    /// [`Self::admit`] at a given time.
     pub(in crate::engine::server::jack) fn admit_at(
         &self,
         key_id: &str,
@@ -190,7 +247,6 @@ impl KeySessions {
         peer: IpAddr,
         now_ns: u64,
     ) -> Result<AdmittedRequest, SessionRefusal> {
-        // A session that ended since the last request is replaced, once.
         for _ in 0..2 {
             let entry = self.current_or_open(key_id, holder, peer, now_ns)?;
             match self.enter(&entry, holder, now_ns) {
@@ -205,8 +261,6 @@ impl KeySessions {
         Err(SessionRefusal::NotAdmitted)
     }
 
-    /// A key that is used from elsewhere while its session is open leaves a
-    /// trace too.
     fn note_network(
         &self,
         admitted: &AdmittedRequest,
@@ -225,8 +279,6 @@ impl KeySessions {
         }
     }
 
-    /// The audit record of a signed request that got no session, at most one a
-    /// minute for each key.
     pub(in crate::engine::server::jack) fn audit_refused(
         &self,
         key_id: &str,
@@ -267,7 +319,6 @@ impl KeySessions {
             }
             Err(_) => return Entrance::Ended,
         };
-        // The same check as before each request of a stream connection.
         if user_dir.session_admission(permit.snapshot()).is_none() {
             return Entrance::Ended;
         }
@@ -281,15 +332,12 @@ impl KeySessions {
         Entrance::Admitted(AdmittedRequest::new(session, Arc::clone(entry), permit))
     }
 
-    /// Unused for longer than the listener allows, with no request running.
     fn is_idle(&self, entry: &KeySession, now_ns: u64) -> bool {
         let last_used = entry.last_used_ns.load(Ordering::Relaxed);
         now_ns.saturating_sub(last_used) > self.idle_limit_ns
             && self.services.families.active_admissions(&entry.identity) == 0
     }
 
-    /// Two first requests at once open one session: the second waits at the
-    /// entry of the key and finds it.
     fn current_or_open(
         &self,
         key_id: &str,
@@ -301,13 +349,30 @@ impl KeySessions {
         if let Some(entry) = self.by_key.peek_with(key_id, known) {
             return Ok(entry);
         }
+        self.open_new(key_id, holder, peer, now_ns)
+    }
+
+    fn open_new(
+        &self,
+        key_id: &str,
+        holder: &KeyHolder,
+        peer: IpAddr,
+        now_ns: u64,
+    ) -> Result<Arc<KeySession>, SessionRefusal> {
         let opening = match self.by_key.entry_sync(key_id.to_owned()) {
             Entry::Occupied(occupied) => return Ok(Arc::clone(occupied.get())),
             Entry::Vacant(vacant) => {
-                let opening = self.open(holder, peer, now_ns)?;
-                // Counted first: once it stands here, another request may end it.
+                let reservation = self.reserve_opening(key_id, subnet_of(peer), now_ns)?;
+                let opening = match self.open(holder, peer, now_ns) {
+                    Ok(opening) => opening,
+                    Err(error) => {
+                        self.unreserve_opening(key_id, subnet_of(peer), reservation);
+                        return Err(error);
+                    }
+                };
                 show_sessions(self.open.fetch_add(1, Ordering::AcqRel) + 1);
-                vacant.insert_entry(Arc::clone(&opening.entry));
+                let entry = vacant.insert_entry(Arc::clone(&opening.entry));
+                drop(entry);
                 opening
             }
         };
@@ -330,7 +395,82 @@ impl KeySessions {
         Ok(entry)
     }
 
-    /// Open the family and its session row as a key login does.
+    /// Account a session opening as auth-init against fixed one-second per-key and per-subnet windows.
+    /// The key index serializes concurrent creation of one session, map-entry guards serialize each
+    /// independent counter, and failed session creation refunds the actual charged windows.
+    fn reserve_opening(
+        &self,
+        key_id: &str,
+        subnet: Subnet,
+        now_ns: u64,
+    ) -> Result<OpeningReservation, SessionRefusal> {
+        let window = now_ns / ns::SECOND;
+        let mut key = self
+            .opening_limits
+            .entry_sync(OpeningKey::Key(key_id.to_owned()))
+            .or_insert(OpeningWindow {
+                window_ns: window,
+                openings: 0,
+            });
+        let key_window = key.get().window_ns.max(window);
+        if key.get().window_ns < key_window {
+            *key.get_mut() = OpeningWindow {
+                window_ns: key_window,
+                openings: 0,
+            };
+        }
+        if key.get().openings >= MAX_KEY_OPENINGS_PER_SECOND {
+            return Err(SessionRefusal::KeyOpeningRateLimited);
+        }
+        key.get_mut().openings += 1;
+        drop(key);
+
+        let mut net = self
+            .opening_limits
+            .entry_sync(OpeningKey::Subnet(subnet))
+            .or_insert(OpeningWindow {
+                window_ns: window,
+                openings: 0,
+            });
+        let subnet_window = net.get().window_ns.max(window);
+        if net.get().window_ns < subnet_window {
+            *net.get_mut() = OpeningWindow {
+                window_ns: subnet_window,
+                openings: 0,
+            };
+        }
+        if net.get().openings >= MAX_SUBNET_OPENINGS_PER_SECOND {
+            drop(net);
+            self.unreserve_key_opening(key_id, key_window);
+            return Err(SessionRefusal::SubnetRateLimited);
+        }
+        net.get_mut().openings += 1;
+        Ok(OpeningReservation {
+            key_window,
+            subnet_window,
+        })
+    }
+
+    fn unreserve_key_opening(&self, key_id: &str, window: u64) {
+        if let Some(mut key) = self
+            .opening_limits
+            .get_sync(&OpeningKey::Key(key_id.to_owned()))
+        {
+            if key.get().window_ns == window {
+                key.get_mut().openings = key.get().openings.saturating_sub(1);
+            }
+        }
+    }
+
+    fn unreserve_opening(&self, key_id: &str, subnet: Subnet, reservation: OpeningReservation) {
+        self.unreserve_key_opening(key_id, reservation.key_window);
+        if let Some(mut net) = self.opening_limits.get_sync(&OpeningKey::Subnet(subnet)) {
+            if net.get().window_ns == reservation.subnet_window {
+                net.get_mut().openings = net.get().openings.saturating_sub(1);
+            }
+        }
+    }
+
     fn open(
         &self,
         holder: &KeyHolder,
@@ -354,7 +494,6 @@ impl KeySessions {
                 }
                 _ => SessionRefusal::Unavailable,
             })?;
-        // First, so that the row of the new session finds the place of the old one.
         for identity in &opened.evicted {
             self.release(identity);
         }
@@ -383,8 +522,6 @@ impl KeySessions {
                 return Err(SessionRefusal::SessionLimit);
             }
         }
-        // A revocation commits before it looks for sessions: it finds this one,
-        // or it is seen here.
         let admitted = families
             .snapshot_for_handle(&opened.handle)
             .is_some_and(|family| user_dir.session_admission(&family).is_some());
@@ -402,7 +539,6 @@ impl KeySessions {
             networks: HashIndex::with_hasher(THasher::default()),
             network_count: AtomicUsize::new(0),
         };
-        // Told by the record of the opening.
         entry.is_new_network(peer);
         Ok(Opening {
             entry: Arc::new(entry),
@@ -428,42 +564,100 @@ impl KeySessions {
         }
     }
 
-    /// The usage stamp is flushed to disk, so it is written off the async
-    /// workers. Detached by design: shutdown waits for the job.
     fn record_key_use(&self, holder: &KeyHolder, now_ns: u64) {
+        let kid = holder.kid.clone();
+        let state = match self.key_use.entry_sync(kid.clone()) {
+            scc::hash_map::Entry::Occupied(occupied) => {
+                let state = Arc::clone(occupied.get());
+                let previous = state.last_attempt_ns.load(Ordering::Acquire);
+                if state.in_flight.load(Ordering::Acquire)
+                    || (previous != 0 && now_ns.saturating_sub(previous) < ns::MINUTE)
+                {
+                    return;
+                }
+                state.in_flight.store(true, Ordering::Release);
+                state
+            }
+            scc::hash_map::Entry::Vacant(vacant) => {
+                if self.key_use_count.load(Ordering::Acquire) >= MAX_KEY_USE_STATES {
+                    return;
+                }
+                let state = Arc::new(KeyUseState {
+                    last_attempt_ns: AtomicU64::new(0),
+                    in_flight: AtomicBool::new(true),
+                });
+                vacant.insert_entry(Arc::clone(&state));
+                self.key_use_count.fetch_add(1, Ordering::AcqRel);
+                state
+            }
+        };
         let user_dir = Arc::clone(&self.services.user_dir);
         let Some(job) = user_dir
             .background_jobs()
             .try_start(JobKind::DirectoryWrite)
         else {
+            state.in_flight.store(false, Ordering::Release);
             return;
         };
-        let (user_id, kid) = (holder.user_id, holder.kid.clone());
-        drop(tokio::task::spawn_blocking(job.cover_blocking(move || {
+        state
+            .last_attempt_ns
+            .store(now_ns.max(1), Ordering::Release);
+        let user_id = holder.user_id;
+        #[cfg(test)]
+        let stamp_count = Arc::clone(&self.stamp_count);
+        #[cfg(test)]
+        let stamp_block = self.stamp_block.lock().clone();
+        let stamp = job.cover_blocking(move || {
+            #[cfg(test)]
+            {
+                stamp_count.fetch_add(1, Ordering::Relaxed);
+                if let Some((started, release)) = stamp_block {
+                    started.wait();
+                    release.wait();
+                }
+            }
             if let Err(error) = user_dir.record_auth_key_use(&user_id, &kid, now_ns) {
                 tracing::warn!(%error, "the use of a login key was not recorded");
             }
-        })));
+            state.in_flight.store(false, Ordering::Release);
+        });
+        drop(tokio::task::spawn_blocking(stamp));
     }
 
-    /// End everything the server holds for a session: family, row, transaction
-    /// and cursors.
+    #[cfg(test)]
+    pub(in crate::engine::server::jack) fn set_fixed_now_for_test(&self, now_ns: u64) {
+        self.fixed_now_ns.store(now_ns, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::server::jack) fn stamp_count(&self) -> usize {
+        self.stamp_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::server::jack) fn block_stamp_with(
+        &self,
+        started: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    ) {
+        *self.stamp_block.lock() = Some((started, release));
+    }
+
     fn release(&self, identity: &SessionIdentity) {
         self.services.handler.release_session(identity.as_bytes());
     }
 
-    /// End the session of a key and forget it, unless it was replaced already.
     fn end(&self, key_id: &str, entry: &Arc<KeySession>) {
-        self.release(&entry.identity);
         let forgotten = self
             .by_key
             .remove_if_sync(key_id, |current| Arc::ptr_eq(current, entry));
-        if forgotten {
-            show_sessions(self.open.fetch_sub(1, Ordering::AcqRel) - 1);
+        if !forgotten {
+            return;
         }
+        self.release(&entry.identity);
+        show_sessions(self.open.fetch_sub(1, Ordering::AcqRel) - 1);
     }
 
-    /// End what has idled out and forget what was ended elsewhere.
     pub(in crate::engine::server::jack) fn sweep(&self) {
         let Ok(now) = UnixNanos::try_now() else {
             return;
@@ -473,9 +667,24 @@ impl KeySessions {
         });
         self.refused_ns
             .retain_sync(|_, told| now.0.saturating_sub(*told) < ns::MINUTE);
+        self.opening_limits.retain_sync(|_, window| {
+            now.0
+                .saturating_sub(window.window_ns.saturating_mul(ns::SECOND))
+                < ns::SECOND
+        });
+        self.key_use.retain_sync(|_, state| {
+            let keep = state.in_flight.load(Ordering::Acquire)
+                || now
+                    .0
+                    .saturating_sub(state.last_attempt_ns.load(Ordering::Acquire))
+                    < ns::MINUTE;
+            if !keep {
+                self.key_use_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            keep
+        });
     }
 
-    /// End every session. For the end of the listener, once no request runs.
     pub(in crate::engine::server::jack) fn end_all(&self) {
         self.end_where(|_| true);
     }

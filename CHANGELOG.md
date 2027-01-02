@@ -73,6 +73,12 @@ What changed for those who built from source before is in
   [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
 - The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
   Windows.
+- Limits of the listener: the body of a request that is refused anyway takes part of a small budget of
+  its own; a key opens at most 2 sessions a second, a subnet 50. An unknown and a revoked key take
+  the same work and get the same answer. The metrics of the logins exist before the first
+  request, and the alert does not count outcomes that are no attack (#2802).
+- After a write whose outcome is unknown the wait before reading again is 150 seconds with the
+  default limits, not 120: the clocks may differ by 30 (#2802).
 - The log line `mcp-jack listener bound` names the key that callers pin, as `answer_key` with
   `answer_key_id`. No stop of the server is needed any more to learn it; `jack-public-key` stays.
 - One address may have as many connections at once as a key requests (`max_requests_per_key`), at
@@ -236,7 +242,11 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
-- Storage and index read errors are no longer swallowed: opening a repository refuses to cache a low version floor when its WAL cannot be read, `subscribe_changelog` returns the feed error instead of `None`, and a failed Jack-key account refresh keeps the account's previous keys and retries on the next lookup or refresh (#2896).
+- Storage read errors are no longer swallowed: opening a repository refuses to cache a low version floor when its existing WAL directory cannot be read, and `subscribe_changelog` returns the feed error instead of `None` (#2896).
+- An insert whose record had very many fields kept a server thread busy for a long time
+  before any right was checked: each field was compared with every field before it.
+  A record with more than 32 fields now looks up its repeated field ids in a hash set,
+  so the check grows with the number of fields (#2889).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

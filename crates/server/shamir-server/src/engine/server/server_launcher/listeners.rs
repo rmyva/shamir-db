@@ -28,6 +28,7 @@ use shamir_transport_ws::listener::{bind_validated as bind_ws, WsListenerProfile
 use shamir_transport_ws::server::{BROWSER_WS_PATH, NATIVE_WS_PATH};
 use shamir_transport_ws::BrowserOriginPolicy;
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::server::server_handle::HttpListenerOutcome;
@@ -61,7 +62,7 @@ use crate::config::{
 use crate::conn_limiter::ConnLimiter;
 use crate::connection::{ConnTasks, ConnectionContext};
 use crate::server::boot_error::BootError;
-use crate::server::jack::{bind_jack_listener, JackServices};
+use crate::server::jack::{bind_jack_listener_with_metrics_gate, JackServices};
 use crate::server_meta::ServerMetaStore;
 use crate::tls::{load_or_generate, subject_alts_from_addrs, LoadedTls};
 use crate::user_directory::FjallUserDirectory;
@@ -98,6 +99,9 @@ pub(super) struct ListenerEnv<'a> {
     /// The process-wide in-flight response-byte budget (RI-15) — the SAME
     /// instance the handler clones; every stream listener shares it.
     pub(super) response_budget: &'a crate::byte_budget::ByteBudget,
+    /// JACK does not serve until the launcher's metrics recorder and its zero
+    /// series are ready. Cloned by `spawn_listeners` into the JACK task.
+    pub(super) jack_metrics_ready: watch::Receiver<bool>,
     pub(super) conn_tasks: &'a ConnTasks,
 }
 
@@ -261,13 +265,14 @@ pub(super) async fn spawn_listeners(
             listener_tasks.push(task);
         }
         if config.security.jack_listener.enabled {
-            let (addr, task) = bind_jack_listener(
+            let (addr, task) = bind_jack_listener_with_metrics_gate(
                 config,
                 env.jack_services(),
                 env.meta,
                 (conn_limiter.clone(), per_ip_limiter.clone()),
                 Arc::clone(&listener_health),
                 shutdown_token.clone(),
+                Some(env.jack_metrics_ready.clone()),
             )
             .await?;
             jack_addr = Some(addr);

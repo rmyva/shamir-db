@@ -601,6 +601,8 @@ fn values_that_have_no_form() {
     check_value("1e3", "ambiguous");
     check_value("-0", "ambiguous");
     check_value("9007199254740992", "$i64");
+    // Has no absolute value in 64 bits.
+    check_value("-9223372036854775808", "$i64");
     check_value("1e999", "beyond the range");
     check_value(r#"{"$i64": 5}"#, "$i64 takes a text, not a number");
     check_value(r#"{"$i64": "9223372036854775808"}"#, "out of range");
