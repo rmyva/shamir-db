@@ -26,8 +26,12 @@ never fall back to admin's create-if-missing behavior for the scheduled path.
 ## Scheduler and lifecycle
 
 Start a server-owned task after the registry is ready. Use monotonic ticks from
-boot readiness: first tick at boot with `run_on_start`, otherwise at boot plus
-one interval. On late wake evaluate at most one tick and move the deadline to
+boot readiness: the first tick is at boot with `run_on_start`. Without
+`run_on_start`, the first deadline counts from the durable anchor when present
+and not in the future (`boot + max(0, interval - age)`; the anchor is the
+last-success timestamp from `server_meta`, falling back to the schedule's
+first-arming timestamp), otherwise `boot + interval`. On late wake evaluate at
+most one tick and move the deadline to
 the next future slot using saturating monotonic elapsed time; no replay, queue
 or immediate retry. Check future deadline
 arithmetic too; report and stop the schedule if it becomes unrepresentable.
@@ -40,7 +44,7 @@ a missing hour cannot admit one. The window limits starts, not completion.
 | In precedence order | Action |
 |---|---|
 | Shutdown | No new work; cancel cooperatively and join. |
-| Outside window | Count `skipped_window`. |
+| Outside window | Count `skipped_window`, log one WARN, and move the next deadline to the start of the next window (local minute boundary `:00`). |
 | Registry/permit occupied, or own post-copy work still running | Count `skipped_busy`; do not enqueue. |
 | Otherwise | Attempt the same registry/adapter/protocol path as admin; count `started` for admitted work and one terminal outcome per non-skip attempt. |
 
@@ -169,7 +173,9 @@ skip pruning, even if a temp sidecar remains. No manifest, protocol or restore c
    name. Protect the newest `keep_last` and separately the just-created copy
    (clock rollback can put it outside that set). Delete oldest eligible first.
    Even if all copies are old, the newest floor stays. The verified protected
-   set is never a deletion target.
+   set is never a deletion target. A copy whose manifest creation time is later
+   than the current clock is not counted in `keep_last`, is not deleted by
+   retention, and is named once in a WARN.
 4. Use existing cleanup primitive `std::fs::remove_dir_all` on each eligible
    directory, one at a time. Check cancellation between calls and join an active
    call; do not abandon it. Log and count deletion errors without failing the

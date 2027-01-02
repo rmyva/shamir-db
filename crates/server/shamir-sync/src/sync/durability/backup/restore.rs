@@ -13,6 +13,7 @@
 //! 2. **Verify source manifest and format stamp** before staging.
 //! 3. **Copy and verify staged files** in an external sibling directory. A
 //!    filesystem-root target without external staging is refused before source access.
+//!    A `data_dir` that is itself a mount point is refused before any copy.
 //!
 //! 3b. **Staged presence re-check** (staged_listing.rs): every file the
 //!    VERIFIED manifest lists must exist as a regular file under the staged
@@ -91,6 +92,11 @@ pub enum RestoreError {
     Io(#[from] std::io::Error),
     #[error("restore target has no external sibling staging location: {0}")]
     DataDirHasNoStagingLocation(PathBuf),
+    #[error(
+        "restore target {0} is a mount point and cannot be replaced by rename — \
+         use a subfolder of the volume as `data_dir`"
+    )]
+    DataDirIsMountPoint(PathBuf),
     #[error(
         "server appears to be running against this data_dir ({0}) — stop it first, \
          or pass --force if you are certain it is not"
@@ -264,6 +270,7 @@ pub struct RestoreReport {
 /// catalogue scan. `SwapFailedRollbackSucceeded` and `SwapPartialFailure` are separate swap
 /// failures; the latter may leave the live pathname absent. A target without
 /// an external sibling staging location is refused before source access.
+/// A `data_dir` that is itself a mount point is refused before any copy.
 ///
 /// Kind-aware: online manifests bypass the callback and use the read-only
 /// source-lock probe; offline/v1 manifests invoke the callback at step 3b'.
@@ -326,6 +333,31 @@ where
     F: FnOnce(&Path) -> Result<(), RestoreError>,
     B: FnOnce(),
 {
+    restore_impl_with_device(
+        from,
+        data_dir,
+        force,
+        policy,
+        probe,
+        before_copy,
+        staged_listing::path_device,
+    )
+}
+
+fn restore_impl_with_device<F, B, D>(
+    from: &Path,
+    data_dir: &Path,
+    force: bool,
+    policy: &EpochPolicy,
+    probe: F,
+    before_copy: B,
+    device_of: D,
+) -> Result<RestoreReport, RestoreError>
+where
+    F: FnOnce(&Path) -> Result<(), RestoreError>,
+    B: FnOnce(),
+    D: Fn(&Path) -> std::io::Result<u64>,
+{
     let canonical_target =
         staged_listing::canonicalize_target(data_dir).map_err(RestoreError::Io)?;
     if !staged_listing::has_external_staging_location(&canonical_target) {
@@ -333,6 +365,7 @@ where
             canonical_target.to_path_buf(),
         ));
     }
+    staged_listing::refuse_mount_point(&canonical_target, &device_of)?;
 
     // Shared cross-process read lease on a MANAGED-root snapshot (no-op for
     // an exported copy): held from before the first read of the snapshot

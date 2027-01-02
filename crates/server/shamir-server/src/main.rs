@@ -45,6 +45,7 @@ use shamir_server::doctor;
 use shamir_server::logging::sink_mode_for;
 use shamir_server::offline_access::OfflineAccess;
 use shamir_server::quarantine_release::ReleaseError;
+use shamir_server::restore::RestoreReport;
 use shamir_server::server::{BootstrapMode, Cli, Subcmd};
 use shamir_server::service::ServiceAction;
 
@@ -117,6 +118,35 @@ fn confirm_key_replacement(assumed: bool) -> bool {
     std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "yes"
 }
 
+fn restore_report_lines(report: &RestoreReport, data_dir: &Path) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "restore ok: {} files, {} bytes restored → {}, {} user(s) had sessions invalidated, {} quarantined",
+            report.files_restored,
+            report.bytes_restored,
+            data_dir.display(),
+            report.users_invalidated,
+            report.users_quarantined
+        ),
+        "restored credentials are quarantined — release each account with \
+         `release-quarantine` (it asks for a new password) before it can log in"
+            .to_string(),
+    ];
+    if let Some(pre) = &report.pre_restore_backup {
+        lines.push(format!(
+            "pre-restore data preserved at {} — remove manually once satisfied",
+            pre.display()
+        ));
+    }
+    if !report.excluded_repositories.is_empty() {
+        lines.push(format!(
+            "excluded repositories: {}",
+            report.excluded_repositories.join(", ")
+        ));
+    }
+    lines
+}
+
 /// Final stdout report for the offline commands: checked write AND flush,
 /// like the batch shell envelope. A failed delivery is exit 1 with a
 /// best-effort stderr note — never a panic, so the shutdown-drain handler
@@ -163,6 +193,9 @@ fn panic_exit(err: &mut dyn Write) -> (u8, bool) {
 #[cfg(test)]
 #[path = "tests/observability/final_report_tests.rs"]
 mod final_report_tests;
+#[cfg(test)]
+#[path = "tests/observability/restore_report_tests.rs"]
+mod restore_report_tests;
 
 fn main() -> std::process::ExitCode {
     match run_main() {
@@ -661,23 +694,8 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                 eprintln!("warning: the restore is not in the server audit log: {why}");
             }
             access.finish()?;
-            println!(
-                "restore ok: {} files, {} bytes restored → {}, {} user(s) had sessions invalidated, {} quarantined",
-                report.files_restored,
-                report.bytes_restored,
-                config.data_dir.display(),
-                report.users_invalidated,
-                report.users_quarantined
-            );
-            println!(
-                "restored credentials are quarantined — release each account with \
-                 `release-quarantine` (it asks for a new password) before it can log in"
-            );
-            if let Some(pre) = &report.pre_restore_backup {
-                println!(
-                    "pre-restore data preserved at {} — remove manually once satisfied",
-                    pre.display()
-                );
+            for line in restore_report_lines(&report, &config.data_dir) {
+                println!("{line}");
             }
             return Ok((0, false));
         }

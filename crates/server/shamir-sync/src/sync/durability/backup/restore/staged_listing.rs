@@ -14,6 +14,8 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -67,6 +69,58 @@ pub(super) fn canonicalize_target(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     let resolved = PathBuf::from(plain_path_text(&resolved.to_string_lossy()));
     Ok(resolved)
+}
+
+/// Device identifier of `path`; a coarse non-unix stub keeps the mount-point
+/// guard compiling there.
+#[cfg(unix)]
+pub(super) fn path_device(path: &Path) -> std::io::Result<u64> {
+    Ok(fs::metadata(path)?.dev())
+}
+
+#[cfg(not(unix))]
+pub(super) fn path_device(_path: &Path) -> std::io::Result<u64> {
+    Ok(0)
+}
+
+/// Refuse a `data_dir` that is itself a mount point: the swap renames the
+/// directory, which fails with `EBUSY` on a mount point. A missing target or
+/// non-directory is left to the normal restore path; only an existing
+/// directory on a different device than its parent is refused before any
+/// source access or copy.
+#[cfg(unix)]
+pub(super) fn refuse_mount_point(
+    data_dir: &Path,
+    device_of: &impl Fn(&Path) -> std::io::Result<u64>,
+) -> Result<(), RestoreError> {
+    let Some(parent) = data_dir.parent() else {
+        return Ok(());
+    };
+    let target = match fs::metadata(data_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(RestoreError::Io(error)),
+    };
+    if !target.is_dir() {
+        return Ok(());
+    }
+    let parent_device = match device_of(parent) {
+        Ok(device) => device,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(RestoreError::Io(error)),
+    };
+    if device_of(data_dir)? != parent_device {
+        return Err(RestoreError::DataDirIsMountPoint(data_dir.to_path_buf()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn refuse_mount_point(
+    _data_dir: &Path,
+    _device_of: &impl Fn(&Path) -> std::io::Result<u64>,
+) -> Result<(), RestoreError> {
+    Ok(())
 }
 
 /// Plain spelling of a verbatim Windows path, as text only: `\\?\UNC\srv\share\x`

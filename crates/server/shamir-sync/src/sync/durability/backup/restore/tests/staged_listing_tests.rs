@@ -29,9 +29,13 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+#[cfg(unix)]
+use crate::format_stamp::EpochPolicy;
 use crate::sync::durability::backup::offline::{verify_manifest, Manifest, ManifestFileEntry};
 use crate::sync::durability::backup::online::copy_engine::hash_file;
 use crate::sync::durability::backup::online::manifest::BACKUP_META_FILE_NAME;
+#[cfg(unix)]
+use crate::sync::durability::backup::restore::restore_impl_with_device;
 use crate::sync::durability::backup::restore::staged_listing::{
     canonicalize_target, has_external_staging_location, plain_path_text,
 };
@@ -799,4 +803,57 @@ fn staging_location_rejects_root_paths_but_allows_normal_targets() {
     assert!(!has_external_staging_location(Path::new("/")));
     let normal_target = std::env::temp_dir().join("restore-target");
     assert!(has_external_staging_location(&normal_target));
+}
+
+/// Catches accepting a `data_dir` that is itself a mount point: the swap's
+/// rename would fail with `EBUSY`, so the restore must refuse BEFORE any copy
+/// runs and leave the target untouched; the same-device positive control
+/// still restores successfully.
+#[cfg(unix)]
+#[test]
+fn mount_point_target_is_refused_before_any_copy() {
+    let root = TempDir::new().expect("temp root");
+    let snapshot = root.path().join("snapshot");
+    let data_dir = root.path().join("data_dir");
+    binding_build_v1_snapshot(&snapshot);
+    seed_target(&data_dir);
+    let canonical = canonicalize_target(&data_dir).expect("resolve target");
+
+    let before_copy_ran = Cell::new(false);
+    let err = restore_impl_with_device(
+        &snapshot,
+        &data_dir,
+        false,
+        &EpochPolicy::compiled(),
+        |_| panic!("probe must not run on mount-point refusal"),
+        || before_copy_ran.set(true),
+        |path| Ok(if path == canonical.as_path() { 2 } else { 1 }),
+    )
+    .expect_err("a mount-point target must be refused before copying");
+
+    assert!(
+        matches!(err, RestoreError::DataDirIsMountPoint(ref path) if path == &canonical),
+        "expected DataDirIsMountPoint({canonical:?}), got: {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("use a subfolder of the volume as `data_dir`"),
+        "message must explain the subfolder workaround, got: {err}"
+    );
+    assert!(
+        !before_copy_ran.get(),
+        "the before-copy seam must not run when the mount point is refused"
+    );
+    binding_assert_target_and_siblings_clean(root.path(), &data_dir);
+
+    restore_impl_with_device(
+        &snapshot,
+        &data_dir,
+        false,
+        &EpochPolicy::compiled(),
+        |_| Ok(()),
+        || {},
+        |_| Ok(1),
+    )
+    .expect("a same-device target must restore successfully");
 }

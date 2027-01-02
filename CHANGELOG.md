@@ -236,6 +236,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Scheduled backups: a tick outside the window moves the next one to the start of the next window instead of skipping for ever, and the first deadline counts from the last durable backup (or first enablement) across restarts. Retention ignores copies whose manifest time is in the future — it keeps and warns on them instead of letting them push out real backups. `restore` refuses a mount-point `data_dir` before copying and lists excluded repositories in its report, and the deployment README runs `restore` as root (#2908).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

@@ -270,6 +270,7 @@ pub fn backup_metrics_snapshot() -> BackupMetricsSnapshot {
 pub(crate) struct ScheduleState {
     cell: ArcSwapOption<ScheduleCell>,
     generation: AtomicU64,
+    backup_anchor_unix_secs: AtomicU64,
 }
 
 impl Default for ScheduleState {
@@ -277,6 +278,7 @@ impl Default for ScheduleState {
         Self {
             cell: ArcSwapOption::empty(),
             generation: AtomicU64::new(0),
+            backup_anchor_unix_secs: AtomicU64::new(0),
         }
     }
 }
@@ -377,6 +379,17 @@ impl ScheduleState {
         });
     }
 
+    /// Durable schedule anchor (epoch seconds, 0 = none) for the next scheduler start.
+    pub(crate) fn set_backup_anchor_unix_secs(&self, anchor: Option<u64>) {
+        self.backup_anchor_unix_secs
+            .store(anchor.unwrap_or(0), Ordering::Release);
+    }
+
+    pub(crate) fn backup_anchor_unix_secs(&self) -> Option<u64> {
+        let secs = self.backup_anchor_unix_secs.load(Ordering::Acquire);
+        (secs != 0).then_some(secs)
+    }
+
     /// A status read takes plain loads only: the metrics snapshot's
     /// scrape-time `fetch_min` write-back must not run on a BackupStatus
     /// read. The run/retention counters stay process-cumulative metrics
@@ -437,6 +450,27 @@ pub fn install_backup_meta_store(store: Arc<ServerMetaStore>, schedule_configure
         .export_last_success_seconds
         .store(armed_at.max(last_success), Ordering::Release);
     install_snapshot_source();
+}
+
+/// Durable schedule anchor (epoch seconds) not ahead of `now`: the last
+/// successful copy when present and valid, otherwise the schedule's first
+/// arming.
+pub(crate) fn schedule_anchor(
+    armed_at: Option<u64>,
+    last_success: Option<u64>,
+    now: u64,
+) -> Option<u64> {
+    let valid = |stamp: u64| stamp != 0 && stamp <= now;
+    last_success
+        .filter(|&stamp| valid(stamp))
+        .or_else(|| armed_at.filter(|&stamp| valid(stamp)))
+}
+
+/// Read the durable schedule anchor for this boot; an unreadable row is ignored.
+pub(crate) fn boot_schedule_anchor(store: &ServerMetaStore) -> Option<u64> {
+    let armed_at = store.backup_armed_at_unix_secs().ok().flatten();
+    let last_success = store.backup_last_success_unix_ns().ok().flatten();
+    schedule_anchor(armed_at, last_success, unix_seconds_now())
 }
 
 /// What this boot does with the schedule clock, decided from the armed-at

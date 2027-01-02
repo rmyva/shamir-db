@@ -24,7 +24,9 @@ use shamir_db::ShamirDb;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::boot::config::diagnostics::backup_online::metrics::install_backup_meta_store;
+use crate::boot::config::diagnostics::backup_online::metrics::{
+    boot_schedule_anchor, install_backup_meta_store,
+};
 use crate::boot::config::diagnostics::backup_online::{schedule, OnlineBackupRegistry};
 use crate::byte_budget::ByteBudget;
 use crate::config::{Config, ResolvedSchedule};
@@ -396,6 +398,13 @@ impl ServerLauncher {
         // (`backup.is_some()`); `metrics::note_success` re-persists the
         // last-success row at every copy success.
         install_backup_meta_store(Arc::clone(&meta), backup.is_some());
+        let backup_anchor = backup
+            .is_some()
+            .then(|| boot_schedule_anchor(&meta))
+            .flatten();
+        online_backup_registry
+            .schedule_cell()
+            .set_backup_anchor_unix_secs(backup_anchor);
         shamir.set_online_backup_admin_port(online_backup_registry.clone());
 
         // R3-2b — online logical-export job (support/export_boot.rs).

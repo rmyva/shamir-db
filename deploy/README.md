@@ -152,9 +152,18 @@ do not copy the files over an existing data directory by hand:
 
 ```bash
 sudo systemctl stop shamir-db
-sudo -u shamir shamir-server --config /etc/shamir/server.ktav restore --from /backups/shamir/<YYYYMMDD_HHMMSS>
+sudo shamir-server --config /etc/shamir/server.ktav restore --from /backups/shamir/<YYYYMMDD_HHMMSS>
 sudo systemctl start shamir-db
 ```
+
+`restore` works with the rights of whoever controls the parent of `data_dir`
+(`/var/lib` is owned by root) and hands the restored directory back to its
+previous owner, so it runs as root rather than `sudo -u shamir`.
+
+In Docker, mount the volume at a parent or use a subfolder of the volume as
+`data_dir` (for example `/var/lib/shamir-db/data`): `restore` refuses a
+`data_dir` that is itself a mount point (such as a Docker `VOLUME`), where the
+swap rename fails with `EBUSY`.
 
 Details, monitoring and checks of a copy: `docs/guide-docs/guide/07-operations.md`.
 

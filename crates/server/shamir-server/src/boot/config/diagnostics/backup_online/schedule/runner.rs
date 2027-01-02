@@ -74,6 +74,11 @@ fn spawn_with_observer(
     let boot = Instant::now();
     let boot_unix_nanos = unix_nanos();
     let schedule_state = registry.schedule_cell();
+    let now_secs = u64::try_from(boot_unix_nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let last_success_age = schedule_state
+        .backup_anchor_unix_secs()
+        .filter(|anchor| *anchor <= now_secs)
+        .map(|anchor| Duration::from_secs(now_secs - anchor));
     let generation = schedule_state.install_schedule_info(ScheduleInfo {
         interval_secs: schedule.interval.as_secs(),
         window: schedule.window.as_ref().map(DailyWindow::label),
@@ -95,9 +100,10 @@ fn spawn_with_observer(
                 schedule.interval,
                 schedule.run_on_start,
                 schedule.window,
+                last_success_age,
             ),
             shutdown,
-            local_minute_of_day,
+            local_minute_and_subminute_ns,
             move || {
                 registry.start_scheduled(
                     schedule.destination.clone(),
@@ -154,15 +160,16 @@ enum Signal {
 pub(super) async fn run(
     (boot, interval, run_on_start): (Instant, Duration, bool),
     window: Option<DailyWindow>,
+    last_success_age: Option<Duration>,
     shutdown: CancellationToken,
-    local_minute: impl FnMut() -> u32,
+    mut local_minute: impl FnMut() -> u32,
     start: impl FnMut() -> Result<ScheduledRunSignals, StartBackupError>,
     note: impl FnMut(ScheduledResult),
 ) {
     run_with_anchor(
-        (boot, interval, run_on_start, window),
+        (boot, interval, run_on_start, window, last_success_age),
         shutdown,
-        local_minute,
+        move || (local_minute(), 0),
         start,
         note,
         |_: Option<Instant>| {},
@@ -171,10 +178,89 @@ pub(super) async fn run(
     .await;
 }
 
-async fn run_with_anchor(
-    (boot, interval, run_on_start, window): (Instant, Duration, bool, Option<DailyWindow>),
+/// Test-only entry with a scripted wall clock, so a virtual-clock test can
+/// exercise sub-minute alignment.
+#[cfg(test)]
+pub(super) async fn run_with_wall_clock(
+    (boot, interval, run_on_start): (Instant, Duration, bool),
+    window: Option<DailyWindow>,
+    last_success_age: Option<Duration>,
     shutdown: CancellationToken,
-    mut local_minute: impl FnMut() -> u32,
+    local_time: impl FnMut() -> (u32, u128),
+    start: impl FnMut() -> Result<ScheduledRunSignals, StartBackupError>,
+    note: impl FnMut(ScheduledResult),
+) {
+    run_with_anchor(
+        (boot, interval, run_on_start, window, last_success_age),
+        shutdown,
+        local_time,
+        start,
+        note,
+        |_: Option<Instant>| {},
+        || {},
+    )
+    .await;
+}
+
+pub(super) fn first_deadline(
+    boot: Instant,
+    interval: Duration,
+    run_on_start: bool,
+    last_success_age: Option<Duration>,
+) -> Option<Instant> {
+    if run_on_start {
+        return Some(boot);
+    }
+    match last_success_age {
+        Some(age) => boot.checked_add(interval.saturating_sub(age)),
+        None => boot.checked_add(interval),
+    }
+}
+
+/// Next tick instant after a window skip: the next window start at local
+/// minute boundary `:00`, subtracting the skipped tick's sub-minute wall-clock
+/// offset read together with its minute.
+pub(super) fn next_window_delay(
+    now: Instant,
+    window: &DailyWindow,
+    minute: u32,
+    subminute_ns: u128,
+) -> Option<Instant> {
+    const NANOS_PER_MINUTE: u128 = 60_000_000_000;
+    let delay_ns = u128::from(window.minutes_until_next_start(minute))
+        .saturating_mul(NANOS_PER_MINUTE)
+        .saturating_sub(subminute_ns.min(NANOS_PER_MINUTE - 1));
+    let delay = Duration::from_nanos(u64::try_from(delay_ns).ok()?);
+    now.checked_add(delay)
+}
+
+/// Reads the local minute of day and the wall-clock sub-minute offset from
+/// one consistent observation. If the minute rolls over between the local
+/// read and the wall-clock read, retry until both surround the same minute
+/// (every timezone offset is a whole number of minutes, so a UTC minute
+/// boundary is also a local minute boundary).
+fn local_minute_and_subminute_ns() -> (u32, u128) {
+    const NANOS_PER_MINUTE: u128 = 60_000_000_000;
+    loop {
+        let before = unix_nanos();
+        let minute = local_minute_of_day();
+        let after = unix_nanos();
+        if before / NANOS_PER_MINUTE == after / NANOS_PER_MINUTE {
+            return (minute, after % NANOS_PER_MINUTE);
+        }
+    }
+}
+
+async fn run_with_anchor(
+    (boot, interval, run_on_start, window, last_success_age): (
+        Instant,
+        Duration,
+        bool,
+        Option<DailyWindow>,
+        Option<Duration>,
+    ),
+    shutdown: CancellationToken,
+    mut local_time: impl FnMut() -> (u32, u128),
     mut start: impl FnMut() -> Result<ScheduledRunSignals, StartBackupError>,
     mut note: impl FnMut(ScheduledResult),
     mut publish_next: impl FnMut(Option<Instant>),
@@ -185,11 +271,7 @@ async fn run_with_anchor(
     // callers pass a no-op; tests await it instead of polling for completion.
     mut on_finished: impl FnMut(),
 ) {
-    let mut next = if run_on_start {
-        Some(boot)
-    } else {
-        boot.checked_add(interval)
-    };
+    let mut next = first_deadline(boot, interval, run_on_start, last_success_age);
     publish_next(next);
     let mut in_flight: Option<InFlight> = None;
     while let Some(deadline) = next {
@@ -217,9 +299,21 @@ async fn run_with_anchor(
                 if shutdown.is_cancelled() {
                     break;
                 }
-                if window.as_ref().is_some_and(|window| !window.contains(local_minute())) {
-                    note(ScheduledResult::SkippedWindow);
-                } else if in_flight.is_some() {
+                if let Some(window) = window.as_ref() {
+                    let (minute, subminute_ns) = local_time();
+                    if !window.contains(minute) {
+                        note(ScheduledResult::SkippedWindow);
+                        tracing::warn!(
+                            window = %window.label(),
+                            minute,
+                            "scheduled backup check skipped: outside the configured backup window"
+                        );
+                        next = next_window_delay(Instant::now(), window, minute, subminute_ns);
+                        publish_next(next);
+                        continue;
+                    }
+                }
+                if in_flight.is_some() {
                     note(ScheduledResult::SkippedBusy);
                 } else {
                     match start() {

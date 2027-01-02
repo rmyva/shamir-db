@@ -82,6 +82,18 @@ impl DailyWindow {
         }
     }
 
+    /// Minutes from local `minute` (0..1439) to this window's next start.
+    pub(crate) fn minutes_until_next_start(&self, minute: u32) -> u32 {
+        const MINUTES_PER_DAY: u32 = 24 * 60;
+        let current = minute % MINUTES_PER_DAY;
+        let delay = (self.start + MINUTES_PER_DAY - current) % MINUTES_PER_DAY;
+        if delay == 0 {
+            MINUTES_PER_DAY
+        } else {
+            delay
+        }
+    }
+
     fn parse(input: &str) -> Result<Self, ConfigError> {
         let [h1, h2, b':', m1, m2, b'-', h3, h4, b':', m3, m4] = *input.as_bytes() else {
             return Err(invalid_window());

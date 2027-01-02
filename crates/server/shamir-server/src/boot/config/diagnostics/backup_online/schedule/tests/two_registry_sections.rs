@@ -731,9 +731,10 @@ async fn window_excluding_now_skips_both_ticks_and_never_admits_a_run() {
         || {},
     );
 
-    // Two full scheduled ticks across virtual hours: the boot tick and the
-    // first aligned tick (boot + one interval) both land OUTSIDE the window.
-    tokio::time::sleep(Duration::from_secs(2 * interval_secs + 60)).await;
+    // Two full scheduled ticks across virtual hours: the boot tick lands
+    // outside the window (next tick moves to the window start, 600 minutes
+    // later), and the second skipped tick fires there.
+    tokio::time::sleep(Duration::from_secs(600 * 60 + 60)).await;
 
     let after = backup_metrics_snapshot();
     assert_eq!(

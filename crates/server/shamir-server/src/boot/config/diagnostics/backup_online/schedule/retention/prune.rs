@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shamir_private_dir::verify_private_dir;
 
@@ -282,10 +283,32 @@ pub(super) fn prune_inner(
 
     owned.push((fresh_time, fresh_path.clone()));
     owned.sort_unstable(); // Creation time, then direct-child name.
-                           // A hard newest-N bound already selects every copy outside the
-                           // protected set; the just-created copy stays protected separately.
-    let excess = owned.len().saturating_sub(policy.keep_last);
-    for (_, path) in owned.into_iter().take(excess) {
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    // A copy whose verified manifest time is later than the current clock is
+    // not selectable: it does not count toward `keep_last` and is never
+    // deleted by retention, so a future manifest time cannot push out real
+    // copies. With a clock before the epoch nothing is selectable (fail-safe).
+    let (selectable, future): (Vec<_>, Vec<_>) =
+        owned.into_iter().partition(|(time, _)| *time <= now_ns);
+    if !future.is_empty() {
+        let names = future
+            .iter()
+            .filter_map(|(_, path)| path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(
+            names = %names,
+            "scheduled backup retention left copies with a future manifest time untouched"
+        );
+    }
+    // A hard newest-N bound already selects every copy outside the
+    // protected set; the just-created copy stays protected separately.
+    let excess = selectable.len().saturating_sub(policy.keep_last);
+    for (_, path) in selectable.into_iter().take(excess) {
         budget.checkpoint()?;
         if path == fresh_path {
             continue;
