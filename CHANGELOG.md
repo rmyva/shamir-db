@@ -242,6 +242,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- A transactional batch and a temporal read of one operation now resolve their repository and its tables through one pinned instance: a rename or a reuse of the repository name between the two lookups can no longer mix two instances (#2877).
 - An insert whose record had very many fields kept a server thread busy for a long time
   before any right was checked: each field was compared with every field before it.
   A record with more than 32 fields now looks up its repeated field ids in a hash set,
