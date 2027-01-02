@@ -144,7 +144,7 @@ Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.
 | `audit_chain_key` | Может forge log entries | Команды смены нет: IMPL §5.3; записи с этим ключом считать недостоверными |
 | Audit log truncation (offline tampering) | Скрыть последние events | `last_audit_*` checkpoint в server_meta detects при startup verify |
 | DB users snapshot | Offline brute (Argon2id-bound) | Force password rotation всем |
-| Полный SystemStore | Всё выше + ticket_key + audit_chain_key | Полный teardown + re-bootstrap + audit forensics |
+| Полный SystemStore | Всё выше + audit_chain_key | Полный teardown + re-bootstrap + audit forensics |
 | Client password | User access | User меняет пароль |
 | Сохранённый на клиенте pin | TOFU bypass attempt | Проверить pin вне протокола и задать заново |
 | Bootstrap token (в TTL) | Создание admin (если ещё не использован) | Войти им первым или выпустить новый (`recover-superuser`) |
@@ -194,7 +194,7 @@ ShamirDB Auth Protocol v2 НЕ гарантирует:
 
 4.12. **Lockout state warmup window.** Первые 60 секунд после restart применяется reduced rate limit (`/4`) пока in-memory state warmup'ится. Без этого distributed attacker мог бы получить burst attempts.
 
-4.13. **Single-process trusted server.** ShamirDB v1 = monolithic process с всеми secrets (`server_secret`, `lockout_secret`, `server_ed25519_priv`, `ticket_key`, `audit_chain_key`) в одной address space. **RCE в любой части = compromise всех secrets simultaneously**. Mitigations:
+4.13. **Single-process trusted server.** ShamirDB v1 = monolithic process с всеми secrets (`server_secret`, `lockout_secret`, `server_ed25519_priv`, `audit_chain_key`) в одной address space. **RCE в любой части = compromise всех secrets simultaneously**. Mitigations:
 - `LimitCORE=0` в `deploy/shamir-db.service` (дампов памяти нет); `mlock` не используется
 - Минимизация attack surface (no FFI с untrusted libraries, no eval)
 - Run в отдельном UID/container с restricted privileges
@@ -202,7 +202,7 @@ ShamirDB Auth Protocol v2 НЕ гарантирует:
 
 **Это не уязвимость**, это design choice для simplicity v1. Документируется явно чтобы deployment expectations были realistic.
 
-4.14. **Clock dependency.** Auth flow зависит от server clock (timestamps в tickets, expires_at, tickets_invalid_before_ns). Server MUST использовать synchronized clock (NTP/PTP). Скачки часов сервер не отслеживает и событий о них не пишет.
+4.14. **Clock dependency.** Auth flow зависит от server clock (expires_at, tickets_invalid_before_ns). Server MUST использовать synchronized clock (NTP/PTP). Скачки часов сервер не отслеживает и событий о них не пишет.
 
 4.15. **Session-only authentication.** Only sessions exist: SCRAM-PIN v2 over native TCP (plain/TLS-exporter), native WSS, local IPC and the browser WSS session endpoint `/shamir/v1/browser`. No bearer REST or bearer WebSocket endpoint exists. The optional HTTPS REST listener accepts only a REST session opened over an authenticated connection, with a holder proof and a one-use nonce per request ([TRANSPORT_HTTP.md](TRANSPORT_HTTP.md)).
 

@@ -1,11 +1,11 @@
 //! Hostile-input tests for the pre-authentication decoders of
-//! shamir-connect (task #2132, brief 266): resumption-ticket wire and the
-//! request/response/error envelope msgpack decoders.
+//! shamir-connect (task #2132, brief 266): the request/response/error
+//! envelope msgpack decoders.
 //!
-//! Every seed is produced by the crate's own public encoders
-//! (`TicketWire::to_bytes`, `encrypt_ticket`, `to_msgpack`); mutations are
-//! deterministic. No panic, no case over 2 s; allocation is tracked by a
-//! counting allocator as a conservative upper bound on peak live bytes.
+//! Every seed is produced by the crate's own public encoders (`to_msgpack`);
+//! mutations are deterministic. No panic, no case over 2 s; allocation is
+//! tracked by a counting allocator as a conservative upper bound on peak
+//! live bytes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::any::Any;
@@ -16,7 +16,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use serde_bytes::ByteArray;
 use shamir_connect::common::credential::HolderSigner;
 use shamir_connect::common::envelope::{
     ErrorEnvelope, RequestEnvelope, RequestEnvelopeView, ResponseEnvelope,
@@ -27,7 +26,6 @@ use shamir_connect::common::proof_envelope::{
 };
 use shamir_connect::common::types::limits::SESSION_ID_BYTES;
 use shamir_connect::frames::reconnect::ReconnectGrantFrame;
-use shamir_connect::server::ticket::{decrypt_ticket, encrypt_ticket, TicketPlain, TicketWire};
 use zeroize::Zeroizing;
 
 const HANG_LIMIT: Duration = Duration::from_secs(2);
@@ -39,7 +37,6 @@ const NESTING_DEPTHS: [usize; 7] = [2, 16, 64, 256, 1024, 1025, 65_536];
 const STRIDE_BIG: usize = 32;
 const ALLOC_FACTOR: usize = 8;
 const ALLOC_BASE: usize = 65_536;
-const TICKET_KEY: [u8; 32] = [0x5au8; 32];
 const XORSHIFT_SEED: u64 = 0x2132_0266_1ace_2244;
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
@@ -63,15 +60,6 @@ fn on_measured_thread() -> bool {
         Some(tid) => std::thread::current().id() == *tid,
         None => false,
     }
-}
-
-fn ticket_version() -> u8 {
-    static VERSION: OnceLock<u8> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        (0..=u8::MAX)
-            .find(|&v| encrypt_ticket(&TICKET_KEY, &plain_with_version(v)).is_ok())
-            .expect("the encoder must accept some ticket version")
-    })
 }
 
 struct CountingAlloc;
@@ -249,31 +237,6 @@ fn sync_case(
     }
 }
 
-fn plain_with_version(version: u8) -> TicketPlain {
-    TicketPlain {
-        version,
-        user_id: ByteArray::new([0xaau8; 16]),
-        username_nfc: "alice".to_string(),
-        transport_kind_at_auth: 1,
-        binding_mode_at_auth: 2,
-        channel_binding_at_auth: ByteArray::new([0xbbu8; 32]),
-        ticket_family_id: ByteArray::new([0xccu8; 16]),
-        original_auth_at_ns: 1_700_000_000_000_000_000,
-        expires_at_ns: 1_700_003_600_000_000_000,
-        family_counter: 7,
-        identity_key_version: 0,
-    }
-}
-
-fn plain_seed() -> TicketPlain {
-    plain_with_version(ticket_version())
-}
-
-fn ticket_seed() -> Vec<u8> {
-    let wire = encrypt_ticket(&TICKET_KEY, &plain_seed()).expect("encrypt seed ticket");
-    wire.to_bytes().expect("serialize seed ticket")
-}
-
 fn request_seed() -> Vec<u8> {
     let mut sid = [0u8; SESSION_ID_BYTES];
     sid[..4].copy_from_slice(&[1, 2, 3, 4]);
@@ -293,22 +256,10 @@ fn error_seed() -> Vec<u8> {
         .expect("encode error seed")
 }
 
-fn decode_case(name: &str, offset: usize, byte: u8, input: &[u8], which: u8, decrypt: bool) {
-    // `move` is required: the closure captures `which` and `decrypt` and is
-    // sent to the worker, so it must own its captures (`'static`).
+fn decode_case(name: &str, offset: usize, byte: u8, input: &[u8], which: u8) {
+    // `move` is required: the closure captures `which` and is sent to the
+    // worker, so it must own its captures (`'static`).
     sync_case(name, offset, byte, input, move |buf| match which {
-        0 => {
-            if let Ok(wire) = TicketWire::from_bytes(buf) {
-                let round = wire.to_bytes().expect("re-encode decoded ticket");
-                assert_eq!(
-                    round, buf,
-                    "ticket wire re-encode must be byte-identical to the input"
-                );
-                if decrypt {
-                    let _ = decrypt_ticket(&TICKET_KEY, None, &wire);
-                }
-            }
-        }
         1 => {
             let _ = RequestEnvelope::from_msgpack(buf);
         }
@@ -325,37 +276,22 @@ fn decode_case(name: &str, offset: usize, byte: u8, input: &[u8], which: u8, dec
 }
 
 fn decode_named(name: &str, offset: usize, byte: u8, input: &[u8]) {
-    let (which, decrypt) = match name {
-        "ticket_wire" => (0, false),
-        "ticket_decrypt" => (0, true),
-        "request_envelope" => (1, false),
-        "request_view" => (2, false),
-        "response_envelope" => (3, false),
-        _ => (4, false),
+    let which = match name {
+        "request_envelope" => 1,
+        "request_view" => 2,
+        "response_envelope" => 3,
+        _ => 4,
     };
-    decode_case(name, offset, byte, input, which, decrypt);
+    decode_case(name, offset, byte, input, which);
 }
 
 fn all_seeds() -> Vec<(String, Vec<u8>)> {
     vec![
-        ("ticket_wire".to_string(), ticket_seed()),
-        ("ticket_decrypt".to_string(), ticket_seed()),
         ("request_envelope".to_string(), request_seed()),
         ("request_view".to_string(), request_seed()),
         ("response_envelope".to_string(), response_seed()),
         ("error_envelope".to_string(), error_seed()),
     ]
-}
-
-#[test]
-fn ticket_wire_round_trip_from_own_encoder() {
-    let seed = ticket_seed();
-    let wire = TicketWire::from_bytes(&seed).expect("seed ticket must parse");
-    assert_eq!(wire.version, ticket_version());
-    let plain = decrypt_ticket(&TICKET_KEY, None, &wire).expect("seed ticket must decrypt");
-    assert_eq!(plain, plain_seed(), "decrypt(encrypt(x)) must equal x");
-    let reencoded = wire.to_bytes().expect("re-encode");
-    assert_eq!(reencoded, seed, "encode is canonical for the seed");
 }
 
 #[test]
@@ -402,40 +338,6 @@ fn single_byte_replacement_every_offset_is_typed_error_or_value() {
     }
 }
 
-#[test]
-fn ticket_ciphertext_len_field_inflation_stays_bounded() {
-    let seed = ticket_seed();
-    let declared = u16::from_be_bytes([seed[13], seed[14]]);
-    assert_eq!(
-        seed.len(),
-        1 + 12 + 2 + declared as usize + 16,
-        "seed layout must match the documented ticket wire format"
-    );
-    for inflated in [0u16, 1, declared, declared.saturating_add(1), u16::MAX] {
-        let mut input = seed.clone();
-        input[13..15].copy_from_slice(&inflated.to_be_bytes());
-        decode_named("ticket_wire", 13, 0, &input);
-        decode_named("ticket_decrypt", 13, 0, &input);
-    }
-}
-
-#[test]
-fn ticket_version_byte_and_tag_mutation_rejects_cleanly() {
-    let seed = ticket_seed();
-    for offset in [0usize, 1, 13, seed.len() - 1] {
-        for byte in [0x00u8, 0xff] {
-            let mut input = seed.clone();
-            input[offset] = byte;
-            sync_case("ticket_decrypt_keyed", offset, byte, &input, |buf| {
-                let wire = TicketWire::from_bytes(buf).ok();
-                if let Some(wire) = wire {
-                    let _ = decrypt_ticket(&TICKET_KEY, None, &wire);
-                }
-            });
-        }
-    }
-}
-
 fn deep_nesting_inputs(seed: &[u8]) -> Vec<Vec<u8>> {
     let mut inputs = Vec::new();
     for depth in NESTING_DEPTHS {
@@ -450,10 +352,10 @@ fn deep_nesting_inputs(seed: &[u8]) -> Vec<Vec<u8>> {
 fn deep_nesting_is_typed_error() {
     for seed in [request_seed(), response_seed(), error_seed()] {
         for input in deep_nesting_inputs(&seed) {
-            decode_case("request_envelope", 0, 0, &input, 1, false);
-            decode_case("request_view", 0, 0, &input, 2, false);
-            decode_case("response_envelope", 0, 0, &input, 3, false);
-            decode_case("error_envelope", 0, 0, &input, 4, false);
+            decode_case("request_envelope", 0, 0, &input, 1);
+            decode_case("request_view", 0, 0, &input, 2);
+            decode_case("response_envelope", 0, 0, &input, 3);
+            decode_case("error_envelope", 0, 0, &input, 4);
         }
     }
 }
@@ -461,9 +363,6 @@ fn deep_nesting_is_typed_error() {
 #[test]
 fn inflated_bin_length_fields_stay_bounded() {
     for (name, seed) in all_seeds() {
-        if name == "ticket_wire" || name == "ticket_decrypt" {
-            continue;
-        }
         for offset in 0..seed.len() {
             // Proper five-byte bin32 header (0xc6 + u32 BE); only overwrite
             // when the whole header fits inside the input, never a truncated
@@ -484,8 +383,8 @@ fn xorshift_random_inputs_are_typed_errors_or_values() {
     for case in 0..RANDOM_CASES {
         let len = (rng.next() as usize) % 160;
         let input = rng.fill(len);
-        let which = (case % 5) as u8;
-        decode_case(&format!("xorshift_{case}"), 0, 0, &input, which, false);
+        let which = (case % 4) as u8 + 1;
+        decode_case(&format!("xorshift_{case}"), 0, 0, &input, which);
     }
 }
 

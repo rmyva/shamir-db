@@ -3,7 +3,7 @@
 //!
 //! Consumer: `crates/server/shamir-server/src/engine/server_meta.rs:374`
 //! `get` (private) — reached through its production callers
-//! `server_secrets`/`audit_chain_key`/`ticket_keys` (`read_blob`, which
+//! `server_secrets`/`audit_chain_key` (`read_blob`, which
 //! calls `get`) after a raw metadata row is seeded via the crate's own
 //! `#[cfg(test)]` seam `set_raw_row_for_test` (server_meta.rs:434);
 //! visibility is NOT widened. Producer: the real writer `put`
@@ -57,8 +57,7 @@ fn fail_case(case: &str, input: &[u8], error: crate::engine::server_meta::MetaEr
 }
 
 /// Control: the freshly initialised store decodes its own writer output
-/// (server_secrets, audit_chain_key, ticket_keys), and the sibling rows
-/// are intact.
+/// (server_secrets, audit_chain_key), and the sibling rows are intact.
 #[test]
 fn control_initialised_store_decodes() {
     let dir = staged_dir();
@@ -68,17 +67,11 @@ fn control_initialised_store_decodes() {
         .expect("writer must have written the secrets row");
     assert!(!seed.is_empty(), "seed bytes must not be empty");
     let worker = Arc::clone(&store);
-    let (secrets, audit, ticket_keys) = run_case("control", &seed, move || {
-        (
-            worker.server_secrets(),
-            worker.audit_chain_key(),
-            worker.ticket_keys(),
-        )
+    let (secrets, audit) = run_case("control", &seed, move || {
+        (worker.server_secrets(), worker.audit_chain_key())
     });
     assert!(secrets.is_ok(), "clean secrets must decode");
     assert!(audit.is_ok(), "clean audit key must decode");
-    let (ticket, _) = ticket_keys.expect("clean ticket keys must decode");
-    assert_ne!(ticket, [0u8; 32], "ticket key must be real material");
 }
 
 /// Empty input and every proper prefix of the captured secrets row:

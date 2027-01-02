@@ -63,10 +63,9 @@ pub const DEFAULT_BOOTSTRAP_NAME: &str = "admin";
 /// File name used for the random-token mode (relative to `data_dir`).
 pub const BOOTSTRAP_TOKEN_FILE: &str = "bootstrap_token.txt";
 
-/// TTL for an outstanding bootstrap token, matching the existing
-/// resumption-ticket TTL convention (`handshake.rs::RESUMPTION_TICKET_TTL_NS`).
-/// A token nobody ever used to log in is best-effort-deleted and consumed
-/// by the boot-time sweep in `server_launcher/launch.rs` once this TTL elapses.
+/// TTL for an outstanding bootstrap token. A token nobody ever used to log in
+/// is best-effort-deleted and consumed by the boot-time sweep in
+/// `server_launcher/launch.rs` once this TTL elapses.
 pub const BOOTSTRAP_TOKEN_TTL_NS: u64 = 24 * shamir_connect::common::time::ns::HOUR;
 
 /// What credentials to use for the bootstrap account.

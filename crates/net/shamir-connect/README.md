@@ -27,7 +27,7 @@ shamir-connect = { version = "0.1", default-features = false, features = ["clien
 ## Status
 
 **v0.1 alpha** — TDD-developed against spec v1 (frozen). The full handshake,
-session lifecycle, password rotation, and resumption tickets are all
+session lifecycle, and password rotation are all
 implemented end-to-end with integration coverage in `tests/`.
 
 Implemented surface (see source layout under `src/`):
@@ -36,10 +36,10 @@ Implemented surface (see source layout under `src/`):
   fake-blob anti-enumeration, password / username (PRECIS) normalization,
   envelope, KDF params, identity, rotation primitives, latency helpers
 - **client/** — bootstrap, SCRAM handshake, password change, key rotation
-- **server/** — bootstrap, handshake, SCRAM verify, session manager, resume
-  tickets, password change, key rotation, audit chain, lockout / rate limit /
-  Argon2 semaphore, durable counters, admin ops, dispatch
+- **server/** — bootstrap, handshake, SCRAM verify, session manager,
+  password change, key rotation, audit chain, lockout / rate limit /
+  Argon2 semaphore, admin ops, dispatch
 
 Integration tests under `tests/` exercise full round-trips for bootstrap,
-handshake, resume, rotation, password change, session lifecycle, admin ops,
+handshake, rotation, password change, session lifecycle, admin ops,
 log redaction, and PRECIS username handling.

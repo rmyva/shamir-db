@@ -16,7 +16,6 @@ use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::bootstrap::BootstrapState;
 use shamir_connect::server::config::ServerSecrets;
 use shamir_connect::server::session::{PendingChangePwChallenge, Session, SessionPermissions};
-use shamir_connect::server::ticket::TicketPlain;
 use shamir_connect::server::user_record::UserRecord;
 use zeroize::Zeroizing;
 
@@ -148,44 +147,6 @@ fn pending_changepw_challenge_debug_redacts_nonces() {
     assert!(!contains_repeated_pattern(&dbg, "de"));
     assert!(!contains_repeated_pattern(&dbg, "ad"));
     assert!(dbg.contains("5000"));
-}
-
-#[test]
-fn ticket_plain_debug_redacts_identifying_fields() {
-    let t = TicketPlain {
-        version: 2,
-        user_id: serde_bytes::ByteArray::new([0x21u8; 16]),
-        username_nfc: "secret-username".into(),
-        transport_kind_at_auth: 0x01,
-        binding_mode_at_auth: 0x01,
-        channel_binding_at_auth: serde_bytes::ByteArray::new([0x33u8; 32]),
-        ticket_family_id: serde_bytes::ByteArray::new([0x44u8; 16]),
-        original_auth_at_ns: 1000,
-        expires_at_ns: 2000,
-        family_counter: 5,
-        identity_key_version: 0,
-    };
-    let dbg = format!("{:?}", t);
-    assert!(dbg.contains("REDACTED"), "expected REDACTED, got: {}", dbg);
-    assert!(
-        !contains_repeated_pattern(&dbg, "21"),
-        "user_id leaked: {}",
-        dbg
-    );
-    assert!(
-        !contains_repeated_pattern(&dbg, "33"),
-        "channel_binding leaked: {}",
-        dbg
-    );
-    assert!(
-        !contains_repeated_pattern(&dbg, "44"),
-        "ticket_family_id leaked: {}",
-        dbg
-    );
-    assert!(!dbg.contains("secret-username"), "username leaked: {}", dbg);
-    assert!(!dbg.contains("superuser"), "roles leaked: {}", dbg);
-    // Non-identifying fields SHOULD appear.
-    assert!(dbg.contains("family_counter") && dbg.contains("5"));
 }
 
 #[test]

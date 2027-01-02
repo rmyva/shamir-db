@@ -445,7 +445,7 @@ pub fn aes256gcm_decrypt_with_cipher(
 /// `buffer` arrives holding ciphertext and is overwritten with plaintext on
 /// success (length unchanged: AES-GCM is a stream cipher under the hood).
 /// `tag` is the 16-byte authentication tag carried alongside ciphertext on
-/// the wire (e.g. from `TicketWire.tag`).
+/// the wire.
 ///
 /// Saves the per-call allocation that the owning [`aes256gcm_decrypt_with_cipher`]
 /// API forces (it concatenates ciphertext + tag into a fresh `Vec`).

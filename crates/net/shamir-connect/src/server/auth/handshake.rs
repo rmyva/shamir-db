@@ -137,8 +137,8 @@ pub struct ChallengeView {
 /// Server's `auth_ok` view — bundles everything the client needs to verify.
 ///
 /// Optional extension fields per spec §2.4 / diagram 01 step 16:
-/// - `resumption_ticket` / `resumption_expires_at_ns`: when the server wants
-///   to issue an initial resumption token (typical happy path).
+/// - `resumption_ticket` / `resumption_expires_at_ns`: always empty / `None`
+///   on the wire (resumption tickets are no longer issued).
 /// - `rotation_in_progress`: when the server is in identity rotation overlap
 ///   AND this connection is from an orphan client still pinning the previous
 ///   key (spec §6.5 / diagram 05 Part B).
@@ -156,7 +156,7 @@ pub struct AuthOkView {
     pub session_id: [u8; limits::SESSION_ID_BYTES],
     /// Absolute session expiry (unix nanos).
     pub expires_at_ns: u64,
-    /// Optional resumption ticket bytes (encrypted blob from `issue_initial_ticket`).
+    /// Optional resumption ticket bytes.
     pub resumption_ticket: Option<Vec<u8>>,
     /// Optional ticket expiry (only meaningful with `resumption_ticket`).
     pub resumption_expires_at_ns: Option<u64>,
@@ -477,14 +477,10 @@ pub fn needs_kdf_upgrade(user_params: KdfParams, current_defaults: KdfParams) ->
 }
 
 impl AuthOkView {
-    /// Attach a server-issued resumption ticket bytes + its expiry.
+    /// Attach server-issued resumption ticket bytes + its expiry.
     ///
-    /// Typical integration: after `verify_proof` returns
-    /// `ProofOutcome::Accepted`, call
-    /// [`crate::server::resume::issue_initial_ticket`] (or
-    /// [`crate::server::ticket::encrypt_ticket_with_cipher`] for finer
-    /// control), then chain `.with_resumption_ticket(bytes, expires)`
-    /// before serializing.
+    /// Resumption tickets are no longer issued; this API stays for wire
+    /// compatibility.
     pub fn with_resumption_ticket(mut self, bytes: Vec<u8>, expires_at_ns: u64) -> Self {
         self.resumption_ticket = Some(bytes);
         self.resumption_expires_at_ns = Some(expires_at_ns);

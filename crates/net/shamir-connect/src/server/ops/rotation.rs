@@ -25,10 +25,7 @@ struct ServerIdentityInner {
     previous: Option<Ed25519Keypair>,
     rotation_until_ns: Option<u64>,
     /// Monotonically increasing version of the current Ed25519 keypair.
-    /// Starts at 0 for `fresh()`; `rotate()` increments by 1. Allows tickets
-    /// to record which keypair they were issued under so that during a
-    /// rotation overlap window the server can reject pre-rotation tickets
-    /// (spec §5.7 NORMATIVE / diagram 12).
+    /// Starts at 0 for `fresh()`; `rotate()` increments by 1.
     current_version: u64,
     rotation_proof: Option<[u8; 64]>,
 }
@@ -55,8 +52,7 @@ impl ServerIdentityState {
 
     /// Construct from explicit material (for rehydration from `__system__/server_meta`).
     ///
-    /// `current_version` MUST match the persisted version counter so that
-    /// post-restart resumes correctly accept/reject in-flight tickets.
+    /// `current_version` MUST match the persisted version counter.
     pub fn from_material(
         current_seed: &[u8; 32],
         previous_seed: Option<&[u8; 32]>,
@@ -104,23 +100,6 @@ impl ServerIdentityState {
     /// Current identity-key version.
     pub fn current_version(&self) -> u64 {
         self.inner.load().current_version
-    }
-
-    /// Whether a ticket carrying `ticket_identity_key_version` is acceptable
-    /// for resumption right now (spec §5.7 NORMATIVE / diagram 12).
-    ///
-    /// Rules:
-    /// - Outside overlap (no `previous`): accept ONLY tickets at `current_version`.
-    ///   (Older tickets predate at least one rotation that already finalized;
-    ///   their issuing keypair is gone — force re-auth.)
-    /// - Inside overlap: ticket version MUST equal `current_version`. Tickets
-    ///   issued under `previous` (i.e., `current_version - 1`) are rejected
-    ///   so orphan clients are forced into full re-auth and thus pick up the
-    ///   `rotation_in_progress` payload (spec §6.5 / diagram 05 Part B).
-    ///
-    #[inline]
-    pub fn is_ticket_version_acceptable(&self, ticket_version: u64) -> bool {
-        ticket_version == self.inner.load().current_version
     }
 
     /// Current public key.
@@ -172,8 +151,7 @@ impl ServerIdentityState {
     ///   the freshest snapshot whenever another writer wins. Whether the
     ///   call was rejected is derived from the outcome after `rcu`, so no
     ///   per-attempt out-flag can leak a stale `rejected` state into a
-    ///   retried winning attempt. Ticket acceptance reads the committed snapshot
-    ///   directly, so the key and version publish as one authoritative state.
+    ///   retried winning attempt.
     ///
     /// Entropy (P2-10 second tranche, RV-CONNECT-387EAA05): the candidate
     /// seed is drawn ONCE, before the `rcu`, through the fallible
@@ -287,9 +265,7 @@ pub struct RotationOutcome {
     pub new_pub: [u8; 32],
     /// Wall-clock end of overlap window.
     pub transition_until_ns: u64,
-    /// New `current_version` after rotation. Used by callers issuing fresh
-    /// tickets immediately so they tag the ticket with the just-incremented
-    /// version (spec §5.7 / diagram 12).
+    /// New `current_version` after rotation.
     pub new_version: u64,
 }
 

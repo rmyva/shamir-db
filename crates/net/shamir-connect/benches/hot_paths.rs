@@ -11,8 +11,7 @@
 //! - `session_store` — DashMap insert / lookup / remove (sub-µs target).
 //! - `crypto_primitives` — HMAC-SHA256, SHA-256, HKDF-SHA256, AES-256-GCM
 //!   encrypt+decrypt, Ed25519 sign+verify.
-//! - `protocol_construction` — auth_message, identity_input, fake_blob,
-//!   ticket encrypt+decrypt (per-handshake / per-resume).
+//! - `protocol_construction` — auth_message, identity_input, fake_blob.
 //! - `handshake_verify` — full ServerHandshake::verify_proof for known and
 //!   unknown user (~once per connection but sets P99 of the auth pipeline).
 //!
@@ -65,9 +64,6 @@ use shamir_connect::server::handshake::{
     AuthInitView, IdentitySnapshot, ProofOutcome, ServerHandshake, SESSION_MAX_AGE_NS,
 };
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
-use shamir_connect::server::ticket::{decrypt_ticket, encrypt_ticket, TicketPlain, TicketWire};
-use shamir_connect::server::ticket::{decrypt_ticket_with_ciphers, encrypt_ticket_with_cipher};
-// (decrypt_ticket_with_ciphers / encrypt_ticket_with_cipher imported above)
 use shamir_connect::server::user_record::UserRecord;
 
 use zeroize::Zeroizing;
@@ -512,81 +508,6 @@ fn main() {
         h.bench("protocol_construction/fake_blob_derive", move || {
             let blob = FakeBlob::derive(black_box(&secret), &username).unwrap();
             black_box(blob);
-        });
-    }
-
-    // Ticket encrypt + decrypt.
-    let ticket_key = [0xddu8; 32];
-    let plain = TicketPlain {
-        version: 2,
-        user_id: serde_bytes::ByteArray::new([0x01u8; 16]),
-        username_nfc: "alice".into(),
-        transport_kind_at_auth: 0x01,
-        binding_mode_at_auth: 0x01,
-        channel_binding_at_auth: serde_bytes::ByteArray::new([0x77u8; 32]),
-        ticket_family_id: serde_bytes::ByteArray::new([0x11u8; 16]),
-        original_auth_at_ns: 1_000_000,
-        expires_at_ns: 2_000_000,
-        family_counter: 1,
-        identity_key_version: 0,
-    };
-    let wire = encrypt_ticket(&ticket_key, &plain).unwrap();
-    {
-        let plain = plain.clone();
-        h.bench("protocol_construction/ticket_encrypt", move || {
-            let w = encrypt_ticket(&ticket_key, black_box(&plain)).unwrap();
-            black_box(w);
-        });
-    }
-    {
-        let wire = wire.clone();
-        h.bench("protocol_construction/ticket_decrypt", move || {
-            let p = decrypt_ticket(&ticket_key, None, black_box(&wire)).unwrap();
-            black_box(p);
-        });
-    }
-
-    // Optim #3 — pre-cached cipher (matches the production hot path pattern:
-    // ResumeConfig holds the scheduled cipher across requests).
-    let ticket_cipher = aes256gcm_cipher(&ticket_key).unwrap();
-    {
-        let ticket_cipher = ticket_cipher.clone();
-        let plain = plain.clone();
-        h.bench(
-            "protocol_construction/ticket_encrypt_cached_cipher",
-            move || {
-                let w = encrypt_ticket_with_cipher(&ticket_cipher, black_box(&plain)).unwrap();
-                black_box(w);
-            },
-        );
-    }
-    {
-        let ticket_cipher = ticket_cipher.clone();
-        let wire = wire.clone();
-        h.bench(
-            "protocol_construction/ticket_decrypt_cached_cipher",
-            move || {
-                let p =
-                    decrypt_ticket_with_ciphers(&ticket_cipher, None, black_box(&wire)).unwrap();
-                black_box(p);
-            },
-        );
-    }
-
-    // Wire framing for ticket.
-    let wire_bytes = wire.to_bytes().unwrap();
-    {
-        let wire = wire.clone();
-        h.bench("protocol_construction/ticket_wire_to_bytes", move || {
-            let bytes = wire.to_bytes().unwrap();
-            black_box(bytes);
-        });
-    }
-    {
-        let wire_bytes = wire_bytes.clone();
-        h.bench("protocol_construction/ticket_wire_from_bytes", move || {
-            let w = TicketWire::from_bytes(black_box(&wire_bytes)).unwrap();
-            black_box(w);
         });
     }
 

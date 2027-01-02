@@ -160,8 +160,8 @@ zeroize: password, salted_password, client_key
   argon2_version: u8,                   // 0x13
   roles: Vec<String>,
   tickets_invalid_before_ns: u64,       // unix nanos. INITIAL VALUE = 0 при createUser/bootstrap.
-                                         // Любой новый ticket будет иметь original_auth_at_ns >> 0 → check passes.
-                                         // См. SESSION_RESUMPTION.md
+                                         // Live session revocation boundary (name kept for compatibility):
+                                         // sessions with created_at_ns <= this value are rejected.
   created_at_ns: u64,
   updated_at_ns: u64
 }
@@ -241,7 +241,7 @@ binding_mode == 0x00 → bytes(32) all zeros
 binding_mode == 0x02 → bytes(32) all zeros (browser; ослабленный режим)
 ```
 
-**Enum extension rule:** unknown enum values → fail-closed (reject auth_init / reject session / reject ticket). Adding new enum value = AUTH minor bump; downstream documents должны bump compatibility matrix entry (см. IMPLEMENTATION_GUIDE §9).
+**Enum extension rule:** unknown enum values → fail-closed (reject auth_init / reject session). Adding new enum value = AUTH minor bump; downstream documents должны bump compatibility matrix entry (см. IMPLEMENTATION_GUIDE §9).
 
 ### 4.3. Server policy для `binding_mode` (NORMATIVE)
 
@@ -561,7 +561,7 @@ Trade-off: добавляет ~50ms latency per handshake. Acceptable — Argon2
 
 8.6. **Restart warmup window**: первые 60 секунд после старта скорость для каждой подсети равна `max(1, floor(auth_init_rate_per_second / 4))`, по умолчанию 2/с. При работе и восстановлении из снимка лимитер хранит до 8 192 подсетей суммарно и до 512 IPv6 `/64` на один `/48`. В IPv4 `/16` всего 256 разных `/24`. При превышении любого из лимитов новая подсеть получает обычный отказ `rate_limited` (native: закрытие до первого кадра без ответа); известные подсети сохраняют свои счётчики.
 
-8.7. **Server clock requirements**: server MUST использовать synchronized clock (NTP с smoothed time источниками или PTP). Большие clock jumps (>5 секунд назад) могут invalidate live tickets; jumps вперёд могут expire active sessions. При detection clock anomaly (`abs(now - last_observed) > 5s`) — log warning event + рекомендуется manual `revokeAllTickets`.
+8.7. **Server clock requirements**: server MUST использовать synchronized clock (NTP с smoothed time источниками или PTP). Большие clock jumps (>5 секунд назад) могут invalidate active sessions; jumps вперёд могут expire active sessions. При detection clock anomaly (`abs(now - last_observed) > 5s`) — log warning event + рекомендуется manual revoke active sessions.
 
 ---
 
@@ -600,9 +600,9 @@ Mitigation для этих случаев = generic errors + generic latency + �
 
 Краткая структура:
 - `__system__/users/{user_id}` — см. §3.5
-- `__system__/server_meta` — server_secret + lockout_secret + ed25519 keypair + ticket_key + audit_chain_key + bootstrap state
-- In-memory: handshake states, auth_failures, lockout state, consumed_counters
-- **Lockout state и consumed_counters** persisted in SystemStore с **батчингом** (NORMATIVE: flush ≤ 5 секунд OR при достижении threshold, синхронный flush на graceful shutdown)
+- `__system__/server_meta` — server_secret + lockout_secret + ed25519 keypair + audit_chain_key + bootstrap state (legacy `ticket_key` field is unused and may still be present on disk)
+- In-memory: handshake states, auth_failures, lockout state
+- **Lockout state** persisted in SystemStore с **батчингом** (NORMATIVE: flush ≤ 5 секунд OR при достижении threshold, синхронный flush на graceful shutdown)
 
 ---
 
@@ -902,8 +902,8 @@ tag is **unconditional** — every call must supply it (the canonical form is
 This is a **top-level `DbRequest`** (not a `BatchOp`): it dispatches through
 the server's connection layer, which has direct access to the user directory
 — the batch engine does not. It mirrors `createUser`'s (§12.1) top-level
-shape for the same reason. After success the target's outstanding tickets
-are invalidated via `tickets_invalid_before_ns` so a stale ticket can never
+shape for the same reason. After success the target's outstanding sessions
+are revoked via `tickets_invalid_before_ns` so a stale session can never
 serve the old privilege state.
 
 **Note (task #557):** the literal `"superuser"` string is RESERVED at the
@@ -932,7 +932,7 @@ superuser, checked before the HMAC gate), same unconditional HMAC tag (the
 canonical form is `b"set_replicator\0<user>\0<on>"` with `<on>` as the
 literal `"true"`/`"false"`), same top-level `DbRequest` shape (not a
 `BatchOp`), same `tickets_invalid_before_ns` bump on success so an
-outstanding ticket can never serve the stale privilege state.
+active session can never serve the stale privilege state.
 
 **Unlike `superuser`, there is no last-remaining guard:** the server does
 not track "how many replicators are left" — zero replicators is a normal
@@ -1093,7 +1093,6 @@ form.
 | `scram_flow_default.{json,toml}` | historical SCRAM vector | Retains fixed v1 transcript bytes for test-vector coverage only |
 | `identity_sig_default.{json,toml}` | identity_sig | Ed25519 (fixed seed) → identity_input + 64-byte signature |
 | `fake_blob_default.{json,toml}` | fake_blob | HKDF(server_secret, "alice") → 80-byte blob (salt‖stored_key‖server_key) |
-| `resumption_ticket_roundtrip.{json,toml}` | resumption ticket | AES-256-GCM encrypt/decrypt над realistic TicketPlain (msgpack) |
 | `identity_rotation_signed_by_old.{json,toml}` | identity rotation | Ed25519 old→new rotation event signature (signed_by_old) |
 
 Each vector is checked against fixed expected data by Rust tests. These fixed

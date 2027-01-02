@@ -19,7 +19,7 @@ vectors use JSON+TOML pairs; the two message-layout fixtures are TOML-only.
 > The original AUTH §16 prose named a single `auth_v1.msgpack` blob. That file
 > never existed; the per-vector JSON+TOML convention is the real, established,
 > working one. Msgpack is used only internally for wire serialization
-> (e.g. `TicketPlain`); the vectors are JSON+TOML for legibility and
+> (e.g. envelope payloads); the vectors are JSON+TOML for legibility and
 > git-diffability. §16 has been rewritten to describe this reality.
 
 Each file follows this schema:
@@ -51,13 +51,12 @@ tls_exporter) so they chain end-to-end: auth_message → Argon2id → SCRAM proo
 | `scram_flow_default.{json,toml}` | SCRAM chain | client_key / server_key / stored_key / client_proof / server_signature over the pinned auth_message |
 | `identity_sig_default.{json,toml}` | identity_sig | Ed25519 (fixed seed) identity_input + 64-byte signature |
 | `fake_blob_default.{json,toml}` | fake_blob | 80-byte HKDF blob (salt‖stored_key‖server_key) for a fixed unknown user |
-| `resumption_ticket_roundtrip.{json,toml}` | resumption ticket | AES-256-GCM encrypt/decrypt over a realistic TicketPlain (msgpack) |
 | `identity_rotation_signed_by_old.{json,toml}` | identity rotation | Ed25519 old→new rotation event signature (signed_by_old) |
 | `auth_key_enrollment_v1.{json,toml}` | key enrollment | transcript and Ed25519 signature of the enrolled key; shared with the TypeScript client |
 
 ## Verification
 
-Every vector is asserted byte-for-byte by `common/tests/test_vectors_tests.rs`,
+Active vectors are asserted byte-for-byte by `common/tests/test_vectors_tests.rs`,
 which re-runs the real production function with the fixed `inputs` and compares
 against the pinned `expected`. An implementation drift (domain-tag reorder,
 HKDF info-string change, KdfParams encoding change) fails the test loudly.

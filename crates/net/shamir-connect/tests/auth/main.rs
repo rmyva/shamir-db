@@ -19,9 +19,6 @@ mod integration_full_auth;
 #[cfg(feature = "server")]
 #[path = "../audit/integration_log_redaction.rs"]
 mod integration_log_redaction;
-#[cfg(feature = "server")]
-#[path = "../resume/mod.rs"]
-mod integration_resume;
 #[cfg(all(feature = "client", feature = "server"))]
 #[path = "../lifecycle/integration_rotation.rs"]
 mod integration_rotation;

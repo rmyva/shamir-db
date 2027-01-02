@@ -56,8 +56,8 @@ pub trait UserDirectory: Send + Sync {
     /// for an existing user, atomically applying `active_keys` and bumping
     /// `tickets_invalid_before_ns` in the same transaction (spec §12.5.3:
     /// proof-of-old-password success must invalidate every outstanding
-    /// resumption ticket for this user, with no window where the new
-    /// credentials are durable but the old tickets are still honoured).
+    /// session for this user, with no window where the new credentials are
+    /// durable but the old sessions are still honoured).
     /// Returns `true` if the user was found and updated, `Err` if the user
     /// does not exist.
     fn update_credentials(

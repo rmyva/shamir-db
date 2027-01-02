@@ -23,7 +23,9 @@ pub struct UserRecord {
     pub server_key: Zeroizing<[u8; 32]>,
     /// Argon2id parameters that produced `stored_key` / `server_key`.
     pub kdf_params: KdfParams,
-    /// `tickets_invalid_before_ns` — anything ≤ this → resume rejected (spec §3.5).
+    /// `tickets_invalid_before_ns` — historical name: resumption tickets are
+    /// gone; this is the live boundary for revoking sessions (anything ≤ this
+    /// is rejected).
     /// **INITIAL VALUE = 0** at createUser/bootstrap so first login passes.
     pub tickets_invalid_before_ns: u64,
 }

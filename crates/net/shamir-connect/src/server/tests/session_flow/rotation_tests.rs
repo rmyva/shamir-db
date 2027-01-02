@@ -1,47 +1,11 @@
 //! Regression tests for `ServerIdentityState` rotation CAS
-//! (RV-CONNECT-F8A5E821): overlap checks and ticket-version acceptance use
-//! the authoritative ArcSwap snapshot.
+//! (RV-CONNECT-F8A5E821): overlap checks and key-version tracking use the
+//! authoritative ArcSwap snapshot.
 
 use crate::common::crypto::with_entropy_failure;
 use crate::server::rotation::ServerIdentityState;
 use std::sync::Arc;
 use std::sync::Barrier;
-#[test]
-fn ticket_issued_from_hello_snapshot_is_rejected_after_rotation_finalizes() {
-    let state = ServerIdentityState::fresh();
-    let hello_time_ns = 1_000;
-    let snapshot = state.snapshot_at(hello_time_ns);
-    let cfg = crate::server::resume::ResumeConfig::new([0x33; 32], None, false, false);
-    let (encoded, _) = crate::server::resume::issue_initial_ticket(
-        cfg.ticket_key(),
-        [0x44; 16],
-        "snapshot-user".into(),
-        crate::common::types::BindingMode::TlsExporter.as_u8(),
-        crate::common::types::BindingMode::TlsExporter.as_u8(),
-        [0x55; 32],
-        snapshot.key_version,
-        hello_time_ns,
-        crate::common::time::ns::HOUR,
-    )
-    .expect("issue ticket from hello snapshot");
-    let wire = crate::server::ticket::TicketWire::from_bytes(&encoded).expect("ticket wire");
-    let decoded = crate::server::ticket::decrypt_ticket(cfg.ticket_key(), None, &wire)
-        .expect("decode initial ticket");
-    assert_eq!(decoded.identity_key_version, snapshot.key_version);
-
-    let outcome = state.rotate(2_000).expect("rotate identity");
-    let overlap_end = 2_000 + crate::server::rotation::ROTATION_OVERLAP_NS;
-    assert!(
-        state.try_finalize(overlap_end),
-        "finalize identity rotation"
-    );
-    assert_eq!(state.current_version(), outcome.new_version);
-    assert!(
-        !state.is_ticket_version_acceptable(decoded.identity_key_version),
-        "ticket issued from the old hello snapshot must be rejected after finalization"
-    );
-}
-
 #[test]
 fn rotation_and_rehydrated_proofs_verify_and_finalization_clears_them() {
     let state = ServerIdentityState::from_material(&[1; 32], Some(&[2; 32]), Some(50), 1);
@@ -109,8 +73,8 @@ fn rv_connect_f8a5e821_rotate_wins_exactly_once_under_contention() {
     );
 }
 
-/// After rotation and finalization, ticket acceptance is derived from the
-/// current authoritative snapshot at each point in the transition.
+/// After rotation and finalization, the key version follows the current
+/// authoritative snapshot at each point in the transition.
 #[test]
 fn rv_connect_f8a5e821_finalize_then_rotate_keeps_versions_coherent() {
     let state = ServerIdentityState::fresh();
@@ -118,8 +82,6 @@ fn rv_connect_f8a5e821_finalize_then_rotate_keeps_versions_coherent() {
 
     assert!(state.rotate(1_000).is_ok());
     assert_eq!(state.current_version(), 1);
-    assert!(state.is_ticket_version_acceptable(1));
-    assert!(!state.is_ticket_version_acceptable(0));
     assert!(
         state.try_finalize(overlap_end),
         "finalize must clear overlap"
@@ -134,12 +96,10 @@ fn rv_connect_f8a5e821_finalize_then_rotate_keeps_versions_coherent() {
         .expect("rotation after finalize");
     assert_eq!(outcome.new_version, 2);
     assert_eq!(state.current_version(), 2);
-    assert!(!state.is_ticket_version_acceptable(1));
-    assert!(state.is_ticket_version_acceptable(2));
 }
 
-/// Repeated snapshot reads must never accept an older version after a
-/// successful rotation; acceptance follows the committed snapshot directly.
+/// Repeated snapshot reads must never report an older version after a
+/// successful rotation; the version follows the committed snapshot directly.
 #[test]
 fn rv_connect_f8a5e821_ticket_acceptance_tracks_authoritative_snapshot() {
     let state = ServerIdentityState::fresh();
@@ -147,8 +107,6 @@ fn rv_connect_f8a5e821_ticket_acceptance_tracks_authoritative_snapshot() {
 
     let first = state.rotate(1_000).expect("first rotation");
     assert_eq!(first.new_version, 1);
-    assert!(state.is_ticket_version_acceptable(1));
-    assert!(!state.is_ticket_version_acceptable(0));
     assert!(
         state.try_finalize(overlap_end),
         "finalize must clear overlap"
@@ -157,15 +115,12 @@ fn rv_connect_f8a5e821_ticket_acceptance_tracks_authoritative_snapshot() {
         .rotate(overlap_end + 1)
         .expect("second rotation after finalize");
     assert_eq!(second.new_version, 2);
-    assert!(state.is_ticket_version_acceptable(2));
-    assert!(!state.is_ticket_version_acceptable(1));
     assert_eq!(state.current_version(), 2);
 }
 
 /// Observable requirement for the rejected-flag fix (RV-CONNECT-F8A5E821):
 /// after a rotation is rejected during overlap, a rotation after the overlap
-/// window must succeed, publish version 2, and ticket acceptance follows the
-/// authoritative snapshot.
+/// window must succeed and publish version 2.
 #[test]
 fn rv_connect_f8a5e821_rejection_then_successful_rotation_returns_ok() {
     let state = ServerIdentityState::fresh();
@@ -183,8 +138,6 @@ fn rv_connect_f8a5e821_rejection_then_successful_rotation_returns_ok() {
         .expect("rotation after rejection + finalize must succeed");
     assert_eq!(outcome.new_version, 2);
     assert_eq!(state.current_version(), 2);
-    assert!(!state.is_ticket_version_acceptable(1));
-    assert!(state.is_ticket_version_acceptable(2));
 }
 
 /// RV-CONNECT-387EAA05 (P2-10 second tranche): under a failing entropy

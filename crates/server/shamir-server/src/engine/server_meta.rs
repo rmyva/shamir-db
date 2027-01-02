@@ -439,16 +439,6 @@ impl ServerMetaStore {
             .map_err(|_| MetaError::Encoding("audit chain key must be exactly 32 bytes".into()))
     }
 
-    /// Current ticket key plus optional previous key (during rotation overlap).
-    pub fn ticket_keys(&self) -> Result<([u8; 32], Option<[u8; 32]>), MetaError> {
-        let p: PersistedTicket = self
-            .read_blob(KEY_TICKET)?
-            .ok_or(MetaError::NotInitialised(KEY_TICKET))?;
-        let current = bytes32(&p.ticket_key);
-        let previous = p.ticket_key_previous.as_ref().map(|v| bytes32(v));
-        Ok((current, previous))
-    }
-
     /// Current Ed25519 identity seed (32 bytes).
     pub fn current_identity_seed(&self) -> Result<[u8; 32], MetaError> {
         let p: PersistedIdentity = self
@@ -657,20 +647,6 @@ impl ServerMetaStore {
     // -----------------------------------------------------------------
     // Setters (each acquires `write_lock`, does RMW or pure write, fsyncs)
     // -----------------------------------------------------------------
-
-    /// Move `current → previous`, install `new_key` as current, set
-    /// `rotated_at_ns = now_ns`.
-    pub fn rotate_ticket_key(&self, new_key: [u8; 32], now_ns: u64) -> Result<(), MetaError> {
-        let _guard = self.write_lock.lock();
-        let prior: PersistedTicket = self.get(KEY_TICKET)?.ok_or_else(|| missing(KEY_TICKET))?;
-        let next = PersistedTicket {
-            ticket_key: Zeroizing::new(new_key.to_vec()),
-            ticket_key_previous: Some(prior.ticket_key),
-            ticket_key_rotated_at_ns: now_ns,
-        };
-        self.put(KEY_TICKET, &next)?;
-        self.persist()
-    }
 
     /// Rotate the audit-chain HMAC key (current → previous, install new).
     pub fn rotate_audit_chain_key(&self, new_key: [u8; 32], now_ns: u64) -> Result<(), MetaError> {

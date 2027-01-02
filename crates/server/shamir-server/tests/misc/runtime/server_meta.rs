@@ -50,13 +50,6 @@ fn init_creates_random_secrets() {
         "audit_chain_key must be independent of server_secret"
     );
 
-    let (ticket_current, ticket_previous) = store.ticket_keys().expect("ticket_keys");
-    assert_ne!(ticket_current, [0u8; 32], "ticket_key must be random");
-    assert!(
-        ticket_previous.is_none(),
-        "no previous ticket on fresh init"
-    );
-
     // Identity rehydrates without panic; current_version starts at 0.
     let identity = store.identity_state().expect("identity_state");
     assert_eq!(identity.current_version(), 0);
@@ -77,7 +70,7 @@ fn init_creates_random_secrets() {
 fn init_persists_across_reopen() {
     let (_dir, path) = tmp_path();
 
-    let (server_secret, lockout_secret, audit_key, ticket_current, created_at_ns, identity_pub) = {
+    let (server_secret, lockout_secret, audit_key, created_at_ns, identity_pub) = {
         let store = ServerMetaStore::open_or_init(&path).expect("init");
         let secrets = store.server_secrets().expect("secrets");
         let identity = store.identity_state().expect("identity_state");
@@ -85,7 +78,6 @@ fn init_persists_across_reopen() {
             secrets.server_secret,
             secrets.lockout_secret,
             store.audit_chain_key().expect("audit_chain_key"),
-            store.ticket_keys().expect("ticket_keys").0,
             store.created_at_ns(),
             identity.current_pub(),
         )
@@ -97,7 +89,6 @@ fn init_persists_across_reopen() {
     assert_eq!(secrets2.server_secret, server_secret);
     assert_eq!(secrets2.lockout_secret, lockout_secret);
     assert_eq!(store.audit_chain_key().expect("audit_chain_key"), audit_key);
-    assert_eq!(store.ticket_keys().expect("ticket_keys").0, ticket_current);
     assert_eq!(
         store.created_at_ns(),
         created_at_ns,
@@ -111,38 +102,6 @@ fn init_persists_across_reopen() {
         identity_pub,
         "Ed25519 seed must rehydrate into the same pub key"
     );
-}
-
-// ---------------------------------------------------------------------------
-// Ticket key rotation
-// ---------------------------------------------------------------------------
-
-#[test]
-fn rotate_ticket_key_atomically() {
-    let (_dir, path) = tmp_path();
-    let store = ServerMetaStore::open_or_init(&path).expect("init");
-
-    let (initial, prev) = store.ticket_keys().expect("ticket_keys");
-    assert!(prev.is_none());
-
-    let new_key = [0xa5u8; 32];
-    let now = 1_700_000_000_000_000_000u64;
-    store.rotate_ticket_key(new_key, now).expect("rotate");
-
-    let (current_after, previous_after) = store.ticket_keys().expect("ticket_keys");
-    assert_eq!(current_after, new_key);
-    assert_eq!(
-        previous_after,
-        Some(initial),
-        "previous slot must hold the pre-rotation key"
-    );
-
-    // Reopen → state preserved (durability test).
-    drop(store);
-    let store = ServerMetaStore::open_or_init(&path).expect("reopen");
-    let (current_after_reopen, previous_after_reopen) = store.ticket_keys().expect("ticket_keys");
-    assert_eq!(current_after_reopen, new_key);
-    assert_eq!(previous_after_reopen, Some(initial));
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +396,7 @@ fn audit_checkpoint_refuses_invalid_genesis_positions() {
 }
 
 // ---------------------------------------------------------------------------
-// Crash simulation: 5 distinct rotations all survive a restart cycle.
+// Crash simulation: 4 distinct rotations all survive a restart cycle.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -445,46 +404,27 @@ fn crash_simulation_preserves_state() {
     let (_dir, path) = tmp_path();
 
     // Step 1: init.
-    let initial_ticket;
     let initial_audit;
     let initial_secret;
     {
         let store = ServerMetaStore::open_or_init(&path).expect("init");
-        initial_ticket = store.ticket_keys().expect("ticket_keys").0;
         initial_audit = store.audit_chain_key().expect("audit_chain_key");
         initial_secret = store.server_secrets().expect("secrets").server_secret;
     }
 
-    // Step 2: rotate ticket_key + crash.
-    let new_ticket = [0x01u8; 32];
-    {
-        let store = ServerMetaStore::open_or_init(&path).expect("reopen-1");
-        store
-            .rotate_ticket_key(new_ticket, 1_000)
-            .expect("rotate_ticket_key");
-        // Drop = simulated crash.
-    }
-
-    // Step 3: rotate audit_chain_key + crash.
+    // Step 2: rotate audit_chain_key + crash.
     let new_audit = [0x02u8; 32];
     {
-        let store = ServerMetaStore::open_or_init(&path).expect("reopen-2");
-        // Verify prior rotation persisted.
-        assert_eq!(store.ticket_keys().expect("ticket_keys").0, new_ticket);
-        assert_eq!(
-            store.ticket_keys().expect("ticket_keys").1,
-            Some(initial_ticket)
-        );
-
+        let store = ServerMetaStore::open_or_init(&path).expect("reopen-1");
         store
             .rotate_audit_chain_key(new_audit, 2_000)
             .expect("rotate_audit_chain_key");
     }
 
-    // Step 4: rotate server_secret + crash.
+    // Step 3: rotate server_secret + crash.
     let new_secret = [0x03u8; 32];
     {
-        let store = ServerMetaStore::open_or_init(&path).expect("reopen-3");
+        let store = ServerMetaStore::open_or_init(&path).expect("reopen-2");
         assert_eq!(store.audit_chain_key().expect("audit_chain_key"), new_audit);
         // Audit chain key has previous slot now; server_secret previous still
         // None because we haven't rotated it yet.
@@ -493,11 +433,11 @@ fn crash_simulation_preserves_state() {
             .expect("rotate_server_secret");
     }
 
-    // Step 5: store_identity_after_rotate + crash.
+    // Step 4: store_identity_after_rotate + crash.
     let cur_seed = [0x04u8; 32];
     let prev_seed = [0x05u8; 32];
     {
-        let store = ServerMetaStore::open_or_init(&path).expect("reopen-4");
+        let store = ServerMetaStore::open_or_init(&path).expect("reopen-3");
         assert_eq!(
             store.server_secrets().expect("secrets").server_secret,
             new_secret
@@ -513,11 +453,11 @@ fn crash_simulation_preserves_state() {
             .expect("store_identity_after_rotate");
     }
 
-    // Step 6: store_audit_checkpoint + crash.
+    // Step 5: store_audit_checkpoint + crash.
     let chk_seq = 99u64;
     let chk_hmac = [0x06u8; 32];
     {
-        let store = ServerMetaStore::open_or_init(&path).expect("reopen-5");
+        let store = ServerMetaStore::open_or_init(&path).expect("reopen-4");
         let identity = store.identity_state().expect("identity_state");
         assert_eq!(identity.current_version(), 7);
         assert_eq!(identity.rotation_until_ns(), Some(4_000));
@@ -530,13 +470,6 @@ fn crash_simulation_preserves_state() {
 
     // Final reopen — every rotation persisted, none lost.
     let store = ServerMetaStore::open_or_init(&path).expect("reopen-final");
-
-    // Ticket: rotated once.
-    assert_eq!(store.ticket_keys().expect("ticket_keys").0, new_ticket);
-    assert_eq!(
-        store.ticket_keys().expect("ticket_keys").1,
-        Some(initial_ticket)
-    );
 
     // Audit chain: rotated once.
     assert_eq!(store.audit_chain_key().expect("audit_chain_key"), new_audit);
@@ -559,7 +492,6 @@ fn crash_simulation_preserves_state() {
     // Sanity: nothing leaked or zeroed during the crash sequence.
     assert_ne!(initial_audit, new_audit);
     assert_ne!(initial_secret, new_secret);
-    assert_ne!(initial_ticket, new_ticket);
 }
 
 // ---------------------------------------------------------------------------

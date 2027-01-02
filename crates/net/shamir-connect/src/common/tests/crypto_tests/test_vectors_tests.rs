@@ -20,11 +20,7 @@
 use crate::common::auth_message::{AuthMessage, AuthMessageInputs};
 use crate::common::bootstrap_message::build_bootstrap_input;
 use crate::common::changepw::{build_auth_message_cp, ChangePwAuthMessageInputs};
-#[cfg(feature = "server")]
-use crate::common::crypto::{aes256gcm_decrypt, aes256gcm_encrypt};
 use crate::common::crypto::{argon2id, ed25519_verify_strict, Ed25519Keypair};
-#[cfg(feature = "server")]
-use crate::common::domain_tags::TICKET_V1;
 use crate::common::fake_blob::FakeBlob;
 use crate::common::identity::{
     build_challenge_identity_input, build_identity_input, sign_identity, ChallengeIdentityTransport,
@@ -34,8 +30,6 @@ use crate::common::rotation::build_rotate_event_input;
 use crate::common::scram::{build_client_proof, build_server_signature, DerivedKeys};
 use crate::common::types::{BindingMode, ProtocolVersion, TransportKind};
 use crate::common::username::NormalizedUsername;
-#[cfg(feature = "server")]
-use crate::server::ticket::TicketPlain;
 
 // Independent layouts assembled from the documented field widths; bootstrap's
 // SHA-256 was computed with Python hashlib, not the production builder.
@@ -117,8 +111,6 @@ const ARGON2_TOML: &str = include_str!("../../../../test-vectors/argon2id_defaul
 const SCRAM_TOML: &str = include_str!("../../../../test-vectors/scram_flow_default.toml");
 const IDENTITY_TOML: &str = include_str!("../../../../test-vectors/identity_sig_default.toml");
 const FAKE_BLOB_TOML: &str = include_str!("../../../../test-vectors/fake_blob_default.toml");
-#[cfg(feature = "server")]
-const TICKET_TOML: &str = include_str!("../../../../test-vectors/resumption_ticket_roundtrip.toml");
 const ROTATION_TOML: &str =
     include_str!("../../../../test-vectors/identity_rotation_signed_by_old.toml");
 const AUTH_MSG_TOML: &str = include_str!("../../../../test-vectors/auth_message_default.toml");
@@ -539,104 +531,8 @@ fn challenge_identity_v2_matches_independent_vector() {
     assert_eq!(hex::encode(signature), vector.expected.challenge_sig_hex);
 }
 
-// ==========================================================================
-// 6. resumption_ticket_roundtrip (AES-256-GCM)
-// ==========================================================================
-
-#[cfg(feature = "server")]
-#[derive(serde::Deserialize)]
-struct TicketVector {
-    inputs: TicketInputs,
-    expected: TicketExpected,
-}
-#[cfg(feature = "server")]
-#[derive(serde::Deserialize)]
-struct TicketInputs {
-    ticket_key_hex: String,
-    ticket_nonce_hex: String,
-    plaintext_msgpack_hex: String,
-    aad_hex: String,
-    ticket_plain_fields: TicketPlainFields,
-}
-#[cfg(feature = "server")]
-#[derive(serde::Deserialize)]
-struct TicketPlainFields {
-    version: u8,
-    user_id_hex: String,
-    username_nfc: String,
-    transport_kind_at_auth: u8,
-    binding_mode_at_auth: u8,
-    channel_binding_at_auth_hex: String,
-    ticket_family_id_hex: String,
-    original_auth_at_ns: i64,
-    expires_at_ns: i64,
-    family_counter: u64,
-    identity_key_version: u64,
-}
-#[cfg(feature = "server")]
-#[derive(serde::Deserialize)]
-struct TicketExpected {
-    ciphertext_and_tag_hex: String,
-    ciphertext_and_tag_total_bytes: usize,
-}
-
-#[cfg(feature = "server")]
-#[test]
-fn resumption_ticket_roundtrip_matches_vector() {
-    let v: TicketVector = toml::from_str(TICKET_TOML).unwrap();
-    let key = hex_to_array::<32>(&v.inputs.ticket_key_hex);
-    let nonce = hex_to_array::<12>(&v.inputs.ticket_nonce_hex);
-    let expected_aad = hex_to_vec(&v.inputs.aad_hex);
-
-    // Reconstruct the realistic TicketPlain and re-serialize to msgpack so the
-    // vector pins the REAL ticket plaintext shape (SESSION_RESUMPTION §2).
-    let user_id = hex_to_array::<16>(&v.inputs.ticket_plain_fields.user_id_hex);
-    let channel_binding =
-        hex_to_array::<32>(&v.inputs.ticket_plain_fields.channel_binding_at_auth_hex);
-    let family_id = hex_to_array::<16>(&v.inputs.ticket_plain_fields.ticket_family_id_hex);
-    let plain = TicketPlain {
-        version: v.inputs.ticket_plain_fields.version,
-        user_id: serde_bytes::ByteArray::from(user_id),
-        username_nfc: v.inputs.ticket_plain_fields.username_nfc.clone(),
-        transport_kind_at_auth: v.inputs.ticket_plain_fields.transport_kind_at_auth,
-        binding_mode_at_auth: v.inputs.ticket_plain_fields.binding_mode_at_auth,
-        channel_binding_at_auth: serde_bytes::ByteArray::from(channel_binding),
-        ticket_family_id: serde_bytes::ByteArray::from(family_id),
-        original_auth_at_ns: v.inputs.ticket_plain_fields.original_auth_at_ns as u64,
-        expires_at_ns: v.inputs.ticket_plain_fields.expires_at_ns as u64,
-        family_counter: v.inputs.ticket_plain_fields.family_counter,
-        identity_key_version: v.inputs.ticket_plain_fields.identity_key_version,
-    };
-    let plaintext = rmp_serde::to_vec_named(&plain).unwrap();
-
-    // Cross-check: the re-serialized msgpack must equal the pinned hex.
-    assert_eq!(
-        hex::encode(&plaintext),
-        v.inputs.plaintext_msgpack_hex,
-        "TicketPlain msgpack serialization drift"
-    );
-
-    // AAD is the envelope-visible "SHAMIR-TICKET-v1" || u8(version).
-    let mut aad = Vec::with_capacity(TICKET_V1.len() + 1);
-    aad.extend_from_slice(TICKET_V1);
-    aad.push(plain.version);
-    assert_eq!(aad, expected_aad, "AAD construction drift");
-
-    let ct_and_tag = aes256gcm_encrypt(&key, &nonce, &plaintext, &aad).unwrap();
-    assert_eq!(ct_and_tag.len(), v.expected.ciphertext_and_tag_total_bytes);
-    assert_eq!(
-        hex::encode(&ct_and_tag),
-        v.expected.ciphertext_and_tag_hex,
-        "AES-256-GCM ciphertext drift for fixed key+nonce+plaintext+aad"
-    );
-
-    // Round-trip: decrypt must yield the original plaintext.
-    let recovered = aes256gcm_decrypt(&key, &nonce, &ct_and_tag, &aad).unwrap();
-    assert_eq!(recovered, plaintext, "AES-GCM round-trip failed");
-}
-
 // ===========================================================================
-// 7. identity_rotation_signed_by_old
+// 6. identity_rotation_signed_by_old
 // ===========================================================================
 
 #[derive(serde::Deserialize)]

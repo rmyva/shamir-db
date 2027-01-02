@@ -127,18 +127,16 @@ pub enum Error {
     #[error("encoding: {0}")]
     Encoding(String),
 
-    /// Durable storage failure (e.g. consumed-counter persist,
-    /// RV-CONNECT-ECE3E157). Server-internal: `to_wire` collapses it to
+    /// Durable storage failure. Server-internal: `to_wire` collapses it to
     /// `AuthFailed`.
     #[error("storage_failure")]
     StorageFailed,
 
     /// Session admission rejected by the per-user cap (RV-CONNECT-0A42F42C /
     /// RV-CONNECT-8AD8B1C8): all sessions active, or sid bound to another
-    /// user. Carries the audited username so the RESUME rejection path can
-    /// emit the same `auth_failed` audit event as login (the login path has
-    /// its own username in scope). Server-internal only: `to_wire` collapses
-    /// it to `AuthFailed`.
+    /// user. Carries the audited username so rejection paths can emit the
+    /// same `auth_failed` audit event as login. Server-internal only: `to_wire`
+    /// collapses it to `AuthFailed`.
     #[error("admission_rejected")]
     AdmissionRejected {
         /// Why admission was rejected (internal audit reason only).
@@ -156,10 +154,9 @@ impl Error {
     /// collapse-set oracle**, enforced by the exhaustive variant test in
     /// `common/tests/types_tests/error_tests.rs` (a new variant that is not
     /// explicitly classified there breaks the build). Production boundaries
-    /// (e.g. `server/state/resume.rs`) keep their explicit
-    /// `map_err(|_| Error::AuthFailed)` calls instead of routing through
-    /// this helper: most of those sites map from non-`Error` error types
-    /// (ticket/cipher/storage failures), so there is no `Error` value to
+    /// keep their explicit `map_err(|_| Error::AuthFailed)` calls instead of
+    /// routing through this helper: most of those sites map from non-`Error`
+    /// error types (e.g. cipher/storage failures), so there is no `Error` value to
     /// call `to_wire` on without adding an intermediate allocation. The
     /// production match above is exhaustive over every variant, so a new
     /// variant forces an explicit classification decision here at compile

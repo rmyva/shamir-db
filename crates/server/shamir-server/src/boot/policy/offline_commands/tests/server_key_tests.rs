@@ -19,7 +19,6 @@ struct Keys {
     version: u64,
     server_secret: [u8; 32],
     lockout_secret: [u8; 32],
-    ticket: ([u8; 32], Option<[u8; 32]>),
     jack: Option<[u8; 32]>,
     audit: [u8; 32],
 }
@@ -45,13 +44,12 @@ fn keys(temp: &TempDir) -> Keys {
         version: identity.current_version(),
         server_secret: secrets.server_secret,
         lockout_secret: secrets.lockout_secret,
-        ticket: store.ticket_keys().expect("ticket"),
         jack,
         audit: store.audit_chain_key().expect("audit key"),
     }
 }
 
-/// A store in the middle of a planned rotation and of a ticket-key overlap.
+/// A store in the middle of a planned identity rotation.
 fn data_dir() -> TempDir {
     let temp = TempDir::new().expect("tempdir");
     let store = meta(&temp);
@@ -59,7 +57,6 @@ fn data_dir() -> TempDir {
     store
         .store_identity_after_rotate([2; 32], [1; 32], u64::MAX, 1)
         .expect("rotate identity");
-    store.rotate_ticket_key([3; 32], 1).expect("rotate ticket");
     drop(store);
     temp
 }
@@ -87,12 +84,8 @@ fn the_new_key_stands_alone_and_the_copied_secrets_are_gone() {
     assert!(snapshot.previous_signer.is_none());
     assert!(snapshot.rotation_proof.is_none());
     assert!(!snapshot.rotation_active);
-    let identity = meta(&temp).identity_state().expect("identity");
-    assert!(!identity.is_ticket_version_acceptable(before.version));
     assert_ne!(after.server_secret, before.server_secret);
     assert_ne!(after.lockout_secret, before.lockout_secret);
-    assert_ne!(after.ticket.0, before.ticket.0);
-    assert_eq!(after.ticket.1, None);
     assert_eq!(after.audit, before.audit);
     assert_eq!(report.previous_pin, sha256(&before.public));
     assert_eq!(report.pin, sha256(&after.public));
@@ -102,12 +95,7 @@ fn the_new_key_stands_alone_and_the_copied_secrets_are_gone() {
 
     let text = report.to_string();
     assert!(text.contains(&hex::encode(report.pin)));
-    for secret in [
-        after.server_secret,
-        after.lockout_secret,
-        after.ticket.0,
-        after.audit,
-    ] {
+    for secret in [after.server_secret, after.lockout_secret, after.audit] {
         assert!(!text.contains(&hex::encode(secret)));
     }
     let entries = FjallAuditAppender::read_log_for_verify(temp.path()).expect("audit log");
@@ -227,10 +215,6 @@ fn replacement_refuses_malformed_answer_row_without_key_changes() {
     assert_eq!(identity.current_version(), before.version);
     assert_eq!(secrets.server_secret, before.server_secret);
     assert_eq!(secrets.lockout_secret, before.lockout_secret);
-    assert_eq!(
-        after.ticket_keys().expect("ticket remains readable"),
-        before.ticket
-    );
     assert_eq!(
         after.audit_chain_key().expect("audit key remains readable"),
         before.audit

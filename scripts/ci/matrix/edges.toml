@@ -334,12 +334,6 @@ propagate = "tests"
 reason = "the server binary compiles these tests (#[path] in main.rs)"
 
 [[edge]]
-paths = ["crates/net/shamir-connect/src/server/tests/infra_tests/durable_counters_tests.rs"]
-crates = ["shamir-server"]
-propagate = "tests"
-reason = "the durable-fjall feature these tests need is turned on by shamir-server"
-
-[[edge]]
 paths = ["crates/devtools/shamir-test-diag/src/tests/tracing_capture_tests.rs"]
 crates = ["shamir-server"]
 propagate = "tests"
