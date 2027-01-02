@@ -116,7 +116,7 @@ fn limits_beyond_what_the_listener_takes_are_refused_when_it_is_enabled() {
         ("max_request_bytes", 16 * 1024 * 1024),
         ("max_reply_bytes", 1024 * 1024),
         ("idle_timeout_secs", 900),
-        ("max_sessions_per_user", 4096),
+        ("max_sessions_per_user", 4095),
         ("max_requests_per_key", 64),
     ] {
         enabled_with(&format!("{member}: {most}"))
@@ -125,7 +125,8 @@ fn limits_beyond_what_the_listener_takes_are_refused_when_it_is_enabled() {
         let above = format!("{member}: {}", most + 1);
         let error = enabled_with(&above).validate();
         assert!(
-            matches!(&error, Err(ConfigError::Validation(message)) if message.contains(member)),
+            matches!(&error, Err(ConfigError::Validation(message))
+                if message.contains(member)),
             "{error:?}"
         );
         // A file from before the listener existed still starts.
@@ -135,6 +136,27 @@ fn limits_beyond_what_the_listener_takes_are_refused_when_it_is_enabled() {
     }
     let error = enabled_with("max_reply_bytes: 1023").validate();
     assert!(error.is_err(), "a refusal would not fit");
+}
+
+#[test]
+fn max_sessions_per_user_is_strictly_below_the_4096_jack_total_at_startup() {
+    let total = shamir_transport_jack::JackLimits::default().max_sessions_total;
+    assert_eq!(total, 4096);
+
+    enabled_with(&format!("max_sessions_per_user: {}", total - 1))
+        .check_for_start()
+        .expect("one below the total is allowed");
+
+    let error = enabled_with(&format!("max_sessions_per_user: {total}"))
+        .check_for_start()
+        .expect_err("the per-user limit must be below the listener total");
+    assert!(
+        matches!(&error, ConfigError::Validation(message)
+            if message.contains("security.jack_listener.max_sessions_per_user")
+                && message.contains("1..=4095")
+                && message.contains("strictly below the JACK total session limit")),
+        "unexpected startup error: {error}"
+    );
 }
 
 /// The transport gets the limits of the settings, and more time than the

@@ -1,0 +1,1 @@
+{"op":"create_cursor","query_version":5,"db":"app","query":{"from":"users","where":{"op":"eq","field":["age"],"value":37}},"page_size":25}

@@ -34,6 +34,32 @@ fn assert_shows(text: &str, line: &str) {
 }
 
 #[test]
+fn every_authentication_connection_result_is_exported_at_zero() {
+    let text = scraped(show_zero_counters);
+    for result in [
+        "auth_missing",
+        "auth_malformed",
+        "auth_unsupported_version",
+        "auth_unknown_key",
+        "auth_inactive_key",
+        "auth_timestamp",
+        "auth_signature",
+        "auth_replay",
+        "auth_unavailable",
+        "auth_encryption_required",
+        "auth_encryption_session",
+        "auth_decryption",
+        "auth_session_limit",
+        "auth_other",
+    ] {
+        assert_shows(
+            &text,
+            &format!("shamir_jack_connections_total{{result=\"{result}\"}} 0"),
+        );
+    }
+}
+
+#[test]
 fn connections_and_requests_are_counted_by_what_became_of_them() {
     let (audit, writer) = kept_audit();
     let text = scraped(|| {
@@ -85,17 +111,19 @@ fn connections_and_requests_are_counted_by_what_became_of_them() {
 #[test]
 fn a_key_of_two_accounts_is_counted_each_time() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let users = FjallUserDirectory::open(dir.path().join("users")).expect("directory");
+    let users = Arc::new(FjallUserDirectory::open(dir.path().join("users")).expect("directory"));
     users.attach_jack_key_index().expect("key index");
     for name in ["alice", "bob"] {
         insert_user(&users, name, false);
         enroll_key(&users, name, [7; 32]);
     }
-    let keys = DirectoryKeys::new(Arc::new(users));
+    let (audit, writer) = kept_audit();
+    let keys = DirectoryKeys::new(Arc::clone(&users), Arc::clone(&writer));
     let shared = jack_key_id(&Ed25519Keypair::from_seed(&[7; 32]).public_bytes());
     let text = scraped(|| {
         assert!(keys.lookup(&shared).is_none());
         assert!(keys.holder(&shared).is_none());
     });
     assert_shows(&text, "shamir_jack_ambiguous_keys_total 2");
+    assert!(audited(&audit, "auth_failed").is_empty());
 }

@@ -31,4 +31,10 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::engine::server) use listener::{bind_jack_listener, JackServices};
+#[cfg(test)]
+pub(in crate::engine::server) use listener::bind_jack_listener;
+#[cfg(test)]
+use listener::serve_after_metrics_ready;
+pub(in crate::engine::server) use listener::{
+    bind_jack_listener_with_metrics_gate, register_zero_metrics, JackServices,
+};

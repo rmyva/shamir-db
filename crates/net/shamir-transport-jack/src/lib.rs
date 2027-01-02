@@ -17,7 +17,8 @@
 //! | Head over `max_head_bytes` | 431 unsigned | `Protocol` | `HeadLimit` | no |
 //! | Malformed HTTP | 400 unsigned | `Protocol` | `RequestRefused` | no |
 //! | Method other than `POST` | 405 unsigned | `Protocol` | `RequestRefused` | no |
-//! | `Jack-Auth` missing, repeated or malformed, of an unknown key, or of a time more than 30 seconds off | 401 unsigned | `Unauthenticated` | `AuthenticationRefused(reason)` | no |
+//! | `Jack-Auth` missing, repeated or malformed, or a time more than 30 seconds off | 401 unsigned | `Unauthenticated` | `AuthenticationRefused(reason)` | no |
+//! | Unknown or inactive key after its bounded body is received, or the shared rejected-body quota is full | 401 unsigned | `Unauthenticated` | `AuthenticationRefused(UnknownKey)` | no |
 //! | Body over `max_body_bytes`, declared or sent in chunks | 413 unsigned | `Protocol` | `BodyLimit` | no |
 //! | No room in `max_buffered_bytes`, or in the share of the host | 503 unsigned | `Protocol` | `BufferLimit`, `AddressBufferLimit` | no |
 //! | Body not complete in `body_timeout`, or silent for `head_timeout` | 408 unsigned | `Protocol` | `Timeout(Body)` | no |
@@ -48,11 +49,13 @@
 //! | Shutdown before the dispatch, and the drain is over | cut | `Client` | `Cancellation` | no |
 //! | Dispatched, then the connection broke, the drain of a shutdown was over, or the dispatcher panicked | cut | `Client` | `DispatchCut` | yes, outcome unknown |
 //!
-//! Every connection carries one request. An answer that needs only the head
-//! is sent before the body is read. The listener then ends its own side and
-//! discards at most 64 KiB for at most one second, so that a peer that is
-//! still sending can read the answer; one that sends more can see a reset
-//! connection instead of the status.
+//! Every connection carries one request. Only an unknown or revoked key with no
+//! rejected-body budget available is refused before the body; other unknown or
+//! revoked keys use the same bounded body read as a known key. An answer that
+//! needs only the head is sent before the body is read. The listener then ends
+//! its own side and discards at most 64 KiB for at most one second, so that a
+//! peer that is still sending can read the answer; one that sends more can see
+//! a reset connection instead of the status.
 //!
 //! A peer that goes away does not end a dispatch: the request runs to its end,
 //! only the reply is lost. The dispatcher learns it from [`JackReceipt`], which
@@ -75,10 +78,17 @@
 //!
 //! # Memory
 //!
-//! Before a signature is checked, a body takes 64 KiB at first and then up to
-//! three times what has arrived of it. The arrived bytes of all bodies stay
-//! within `max_buffered_bytes`, those of one host within its share. After the
-//! signature the SDK parses the body into a tree, which takes **up to about 90
+//! Before a signature is checked, active bodies charge their payload bytes; rejected bodies with
+//! exact lengths reserve those bytes before `100-continue`, with a one-byte minimum even at zero.
+//! A rejected body without an exact length reserves `min(max_body_bytes, 4 MiB, 64 KiB)` up front
+//! and charges each capacity increase before growing the buffer. These are application-accounted
+//! quotas, not exact process-memory limits: allocator metadata/rounding, HTTP parser/read buffers,
+//! and other transport overhead are excluded. `max_buffered_bytes` and the per-host share bound
+//! active payload bytes and rejected buffer-capacity charges. Unknown and inactive keys additionally
+//! share a 4 MiB rejected-body budget and one rejected-body slot per host. Fully received rejected
+//! bodies are hashed and verified once (unknown keys use a fixed valid dummy public key), then
+//! refused with the same 401. After the signature the SDK parses the body into a tree, which takes
+//! **up to about 90
 //! bytes per byte of the body**: with the
 //! default `max_body_bytes` of 1 MiB up to 90 MiB for each runtime worker, with
 //! 16 MiB up to 1.4 GiB. Raise the limit only with that in mind. The parse has
@@ -126,6 +136,9 @@ pub use config::{
 #[cfg(feature = "testsupport")]
 #[doc(hidden)]
 pub use mcp_jack;
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub use server::serve_stream;
 
 pub use dispatch::{
     JackConnectionGate, JackDispatchError, JackDispatchFuture, JackDispatcher, JackKey,

@@ -5,6 +5,7 @@
 
 pub mod data;
 pub mod decode;
+pub mod named;
 pub mod transport;
 pub mod wasm;
 

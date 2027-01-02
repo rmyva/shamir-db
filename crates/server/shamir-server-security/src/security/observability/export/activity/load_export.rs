@@ -14,7 +14,11 @@ pub struct LoadMetricsSnapshot {
     pub connections_rejected_total: u64,
     /// Connection admissions refused at the per-IP limit since boot.
     pub connections_rejected_per_ip_total: u64,
-    /// Native, REST and WebSocket requests refused by post-auth rate limiting since boot.
+    /// Native, REST and WebSocket requests refused by post-auth rate limiting since boot;
+    /// mcp-jack post-auth rate-limit refusals increment
+    /// `shamir_jack_requests_total{outcome="not_run"}`. Its
+    /// `shamir_jack_connections_total{result="key_request_limit"}` series counts only
+    /// per-key concurrency admission refusals.
     pub post_auth_rejected_total: u64,
     /// Configured Argon2 permit pool size.
     pub argon2_permits_capacity: u32,
@@ -81,7 +85,7 @@ pub(crate) fn render_load_series(
         render_sample(
             out,
             "shamir_post_auth_rate_limit_rejected_total",
-            "Native, REST and WebSocket requests refused by post-auth rate limiting since boot",
+            "Native, REST and WebSocket requests refused by post-auth rate limiting since boot; mcp-jack post-auth rate-limit refusals increment shamir_jack_requests_total{outcome=\"not_run\"}; shamir_jack_connections_total{result=\"key_request_limit\"} counts only per-key concurrency admission refusals.",
             "counter",
             snapshot.post_auth_rejected_total,
         );
