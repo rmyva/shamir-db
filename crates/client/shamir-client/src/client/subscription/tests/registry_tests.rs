@@ -38,10 +38,130 @@ fn register(lifecycle: &Lifecycle, id: u64) -> SubscriptionHandle {
     SubscriptionHandle::new(id, rx, tx.downgrade(), lifecycle.subs.clone(), term_rx)
 }
 
+fn register_strict(lifecycle: &Lifecycle, id: u64) -> SubscriptionHandle {
+    let (tx, rx) = mpsc::channel(EARLY_BUFFER_CAP);
+    let (term_tx, term_rx) = oneshot::channel();
+    lifecycle
+        .subs
+        .register_strict(id, tx.clone(), term_tx)
+        .expect("open strict registration");
+    SubscriptionHandle::new(id, rx, tx.downgrade(), lifecycle.subs.clone(), term_rx)
+}
+
 fn assert_no_residue(lifecycle: &Lifecycle) {
     assert_eq!(lifecycle.subs.early_total(), 0, "early budget leaked");
     assert_eq!(lifecycle.subs.debug_early_total(), 0, "early items leaked");
     assert!(lifecycle.subs.is_empty(), "registry entry leaked");
+}
+
+#[tokio::test]
+async fn live_strict_overflow_drains_prefix_then_ends_without_more_pushes() {
+    let state = Lifecycle::new();
+    let mut handle = register_strict(&state, 71);
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        assert!(state.subs.route(envelope(71, seq)));
+    }
+    assert!(state.subs.route(envelope(71, EARLY_BUFFER_CAP as u64)));
+
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        assert_eq!(handle.next().await, Some(envelope(71, seq)));
+    }
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("strict overflow must release its strong sender");
+    assert_eq!(ended, None);
+    assert!(handle.overflowed());
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn early_strict_overflow_drains_prefix_then_ends_without_more_pushes() {
+    let state = Lifecycle::new();
+    for seq in 0..=EARLY_BUFFER_CAP as u64 {
+        assert!(state.subs.route(envelope(72, seq)));
+    }
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_CAP);
+
+    let mut handle = register_strict(&state, 72);
+    assert_eq!(
+        state.subs.early_total(),
+        0,
+        "registration releases early budget"
+    );
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        assert_eq!(handle.next().await, Some(envelope(72, seq)));
+    }
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("early overflow must release its strong sender");
+    assert_eq!(ended, None);
+    assert!(handle.overflowed());
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn early_strict_overflow_does_not_flush_closed_after_gap() {
+    let state = Lifecycle::new();
+    for seq in 0..=EARLY_BUFFER_CAP as u64 {
+        assert!(state.subs.route(envelope(74, seq)));
+    }
+    assert!(state.subs.route(closed_envelope(74)));
+
+    let mut handle = register_strict(&state, 74);
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        assert_eq!(handle.next().await, Some(envelope(74, seq)));
+    }
+    assert_eq!(handle.next().await, None);
+    assert!(handle.overflowed());
+    assert_eq!(state.subs.marks_held(), 1, "overflow marks the route once");
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn strict_registration_reports_loss_at_a_vacant_aggregate_key() {
+    let state = Lifecycle::new();
+    for id in 0..EARLY_BUFFER_TOTAL_CAP as u64 {
+        assert!(state.subs.route(envelope(id, 0)));
+    }
+    let lost_id = EARLY_BUFFER_TOTAL_CAP as u64;
+    assert!(state.subs.route(envelope(lost_id, 0)));
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_TOTAL_CAP);
+
+    let mut handle = register_strict(&state, lost_id);
+    let ended = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("vacant-key overflow must release its strong sender");
+    assert_eq!(ended, None);
+    assert!(handle.overflowed());
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_TOTAL_CAP);
+    state.shutdown(CloseCause::PeerEof);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.early_bytes(), 0);
+}
+
+#[tokio::test]
+async fn strict_closed_frame_survives_a_full_live_queue() {
+    let state = Lifecycle::new();
+    let mut handle = register_strict(&state, 73);
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        state.subs.route(envelope(73, seq));
+    }
+    state.subs.route(closed_envelope(73));
+
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        assert_eq!(handle.next().await, Some(envelope(73, seq)));
+    }
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("closed frame must be preserved after the full queue drains");
+    assert_eq!(closed, Some(closed_envelope(73)));
+    assert_eq!(handle.next().await, None);
+    assert!(!handle.overflowed());
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

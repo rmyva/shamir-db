@@ -6,8 +6,9 @@ use std::time::Duration;
 
 #[cfg(any(test, feature = "test-util"))]
 use shamir_collections::TFxMap;
+use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-util"))]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::{Mutex, OnceLock};
 #[cfg(any(test, feature = "test-util"))]
@@ -382,7 +383,17 @@ pub(crate) async fn checkpoint(
         COMMIT_PARK_REACHED.notify_waiters();
         COMMIT_PARK_RELEASE.notified().await;
     }
-    let outcome = staged_checkpoint_outcome(repo, permit, receipt, old).await?;
+    // The store shows the new bookmark before the rows are published: until then
+    // no status may name it.
+    repo.bookmark_ceiling.store(old.bookmark, Ordering::Release);
+    let outcome = match staged_checkpoint_outcome(repo, permit, receipt, old).await {
+        Ok(outcome) => outcome,
+        // Nothing was committed.
+        Err(error) => {
+            repo.bookmark_ceiling.store(u64::MAX, Ordering::Release);
+            return Err(error);
+        }
+    };
     #[cfg(any(test, feature = "test-util"))]
     let outcome = if outcome == AtomicCommitOutcome::Committed
         && SIMULATE_CHECKPOINT_UNCERTAIN.load(Ordering::Acquire)
@@ -437,6 +448,7 @@ pub(crate) async fn checkpoint(
         // exposure; no concurrent lifecycle worker can publish against this gate.
         publish::apply_publication(gate, group.as_ref(), publication);
     }
+    repo.bookmark_ceiling.store(u64::MAX, Ordering::Release);
     (completion.on_published)();
     // Phase::Checkpointed fires only AFTER the publication has completed —
     // a test that drops the apply future at this phase can never observe

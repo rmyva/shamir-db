@@ -42,8 +42,10 @@ pub struct SubscriptionHandle {
     /// The preserved `closed` frame, delivered by `next()` after the queue
     /// drained, exactly once.
     pending_closed: Option<PushEnvelope>,
-    /// Cached cause once observed.
+    /// Cached connection cause once observed.
     terminal: Option<CloseCause>,
+    /// Set when a strict subscription loses a push.
+    overflowed: bool,
 }
 
 /// How one subscription stream ends.
@@ -54,6 +56,8 @@ pub(crate) enum SubEnd {
     /// The server ended this subscription; the frame is the received
     /// `closed` push, preserved when the queue was full.
     ServerClosed(PushEnvelope),
+    /// A strict consumer lost a push to the bounded queue.
+    Overflow,
 }
 
 impl SubscriptionHandle {
@@ -73,6 +77,7 @@ impl SubscriptionHandle {
             term_rx: Some(termination),
             pending_closed: None,
             terminal: None,
+            overflowed: false,
         }
     }
 
@@ -102,6 +107,13 @@ impl SubscriptionHandle {
         self.terminal.clone()
     }
 
+    /// Whether this stream ended after losing a push in strict mode. The
+    /// retained prefix still drains through `next()` before it returns `None`.
+    pub fn overflowed(&mut self) -> bool {
+        self.drain_sub_end();
+        self.overflowed
+    }
+
     /// Consume the single-shot termination channel, caching its outcome.
     fn drain_sub_end(&mut self) {
         let Some(rx) = self.term_rx.as_mut() else {
@@ -115,6 +127,10 @@ impl SubscriptionHandle {
             Ok(SubEnd::ServerClosed(env)) => {
                 self.term_rx = None;
                 self.pending_closed = Some(env);
+            }
+            Ok(SubEnd::Overflow) => {
+                self.term_rx = None;
+                self.overflowed = true;
             }
             // The sender is gone without a resolution: nothing will come.
             Err(oneshot::error::TryRecvError::Closed) => self.term_rx = None,

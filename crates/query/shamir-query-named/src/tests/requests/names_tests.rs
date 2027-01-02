@@ -62,10 +62,9 @@ fn a_request_that_only_reads_asks_to_read() {
     );
 }
 
-/// One operation that writes makes every name one to register, as the clients
-/// do (`readsOnly` in `session.ts`).
+/// Each operation is judged by itself: a read beside a write registers nothing.
 #[test]
-fn a_request_that_writes_asks_to_register() {
+fn only_an_operation_that_writes_asks_to_register() {
     let request = request(
         r#"{
             "a": {"from": "t", "where": {"op": "exists", "field": ["x"]}},
@@ -84,15 +83,24 @@ fn a_request_that_writes_asks_to_register() {
     );
     assert_eq!(
         asked(&request),
-        [
-            "main: x Write",
-            "second: f Write, m Write, n Write, r Write"
-        ]
+        ["main: x Read", "second: f Write, m Write, n Write, r Write"]
     );
 }
 
+/// A name that is read by one operation and written by another has to exist,
+/// in whatever order they stand.
+#[test]
+fn a_name_that_is_read_and_written_is_registered() {
+    let read = r#"{"from": "t", "where": {"op": "exists", "field": ["x"]}}"#;
+    let write = r#"{"insert_into": "t", "values": [{"x": 1}]}"#;
+    for (first, second) in [(read, write), (write, read)] {
+        let request = request(&format!(r#"{{"a": {first}, "b": {second}}}"#));
+        assert_eq!(asked(&request), ["main: x Write"]);
+    }
+}
+
 /// The condition `when` belongs to the repository of its operation, and to
-/// `main` where the operation names none.
+/// `main` where the operation names none. It is only compared.
 #[test]
 fn names_of_a_condition_belong_to_the_operation() {
     let request = request(
@@ -108,10 +116,7 @@ fn names_of_a_condition_belong_to_the_operation() {
             }
         }"#,
     );
-    assert_eq!(
-        asked(&request),
-        ["second: n Write, x Write", "main: y Write"]
-    );
+    assert_eq!(asked(&request), ["second: n Write, x Read", "main: y Read"]);
 }
 
 /// As an expression a map has no names of its own, with `$map` it is data and

@@ -13,8 +13,9 @@
  *     skip-if-empty.
  *   - `BatchRequest.transactional` is `#[serde(default = false)]` →
  *     omitted when false.
- *   - `BatchRequest.return_all` is `#[serde(default = true)]` → omitted
- *     when true (default).
+ *   - `BatchRequest.return_all` is `#[serde(default = true)]`; the TS
+ *     builder omits an unset value, and the numeric adapter preserves its
+ *     established wire encoding for that omitted value.
  *   - `BatchRequest.name`, `isolation`, `durability`, `return_only`,
  *     `limits` are `skip_serializing_if = "Option::is_none"` → omitted
  *     when unset.
@@ -173,7 +174,7 @@ export interface BatchRequest {
   durability?: DurabilityLevel;
   index_visibility?: IndexVisibility;
   queries: Record<string, QueryEntry>;
-  return_all?: false;
+  return_all?: boolean;
   return_only?: string[];
   limits?: BatchLimits;
 }

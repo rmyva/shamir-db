@@ -5,7 +5,7 @@ use shamir_collections::TMap;
 /// What becomes of a name that has no id yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameUse {
-    /// The request only reads: an unknown name matches nothing.
+    /// Only operations that read have it: an unknown name matches nothing.
     Read,
     /// The name has to exist: the caller registers it under the rights of the
     /// user before [`NamedRequest::encode`](crate::server::NamedRequest::encode).

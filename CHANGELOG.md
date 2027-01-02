@@ -60,6 +60,12 @@ What changed for those who built from source before is in
 
 - **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
 
+### Grouped-read output labels
+- TypeScript and Node now reject duplicate grouping labels, as Rust already did. Select the keys with distinct aliases instead. (#2865)
+- mcp-jack: a read beside a write in one request no longer registers the field names it only reads, and
+  needs no right to write for them; a name nobody has written matches nothing there, as in a request that
+  only reads and as in the TypeScript client (#2865).
+
 ### mcp-jack: guide, specification and live tests
 - The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
   experimental listener on to the first request of an agent with the least rights, and tells what
@@ -104,6 +110,14 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- In the TypeScript client, a read of a missing dictionary name treats it as absent and never registers it, even when the same batch also writes.
+- In the TypeScript client, server `closed` and `slow_consumer` subscription endings now reject with `SubscriptionEndedError` after queued events drain, while local iterator stops remain quiet.
+- TypeScript live subscriptions reject with `SubscriptionOverflowError` after a bounded queue overflows.
+- The `@shamir/client` builder transmits `returnAll(true)` explicitly, while an unset option is still encoded as `false` on the numeric wire.
+- In the TypeScript client, an unanswered quiet keepalive ping closes the channel after 30 seconds and rejects pending calls; sent writes have an unknown outcome.
+- In the TypeScript client, normal batch deadlines use the effective `max_execution_time_secs` plus five seconds, with the server clamping that limit to 1–3,600 seconds; caller timeouts override the default, and long operations remain unchanged.
+- In the TypeScript client, `gt`, `gte`, `lt`, `lte`, `between`, and ordered `value_compare` and `computed` filters reject a `bigint` above `i64::MAX` because decimal-string literals cannot be ordered against `Int` values.
+
 - A cursor over a query with `limit`, `offset`, `page` or `after` is refused with
   `validation`. The server dropped them in silence and gave all rows. The clients refuse
   such a query before anything is sent, and `data query --page-size` of the shell refuses
@@ -222,6 +236,12 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
+  repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
+  `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
+  nothing behind and can be sent again; before, the next open carried it out (#2846).
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).

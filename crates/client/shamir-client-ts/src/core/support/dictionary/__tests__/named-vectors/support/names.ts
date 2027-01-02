@@ -3,7 +3,8 @@
 import { ShamirDbError } from '../../../../errors.js';
 import { DictionaryCache, DictionaryFieldError, type DictionarySnapshot } from '../../../dictionary-cache.js';
 import { lowerForWire, type DictionaryTransport } from '../../../dictionary-execute.js';
-import { NumericSession } from '../../../numeric/session.js';
+import { NumericSession, wantedNames } from '../../../numeric/session.js';
+import { planBatch, type AliasPlan, type BatchPlan } from '../../../numeric/request-plan.js';
 import { encodeDbRequest } from '../../../../wire-dict/root/request.js';
 import { REPOS } from './dictionaries.js';
 
@@ -48,8 +49,36 @@ function scopeRepos(lowered: object): string[] {
   return scopes.map((scope: unknown) => (Array.isArray(scope) ? String(scope[0]) : (scope as { repo: string }).repo));
 }
 
+function isHistory(alias: AliasPlan): boolean {
+  const temporal = alias.request['temporal'];
+  return alias.op === 'from' && alias.labels === undefined && typeof temporal === 'object' && temporal !== null
+    && !Array.isArray(temporal) && (temporal as { kind?: unknown }).kind === 'history';
+}
+
+function historyRepos(plan: BatchPlan): string[] {
+  return [...plan.values()].flatMap((alias) => [
+    ...(isHistory(alias) ? [alias.repo] : []),
+    ...(alias.body === undefined ? [] : historyRepos(alias.body)),
+  ]);
+}
+
+function discoverNames(request: object): Known {
+  const discovered: Known = new Map();
+  for (const [repo, names] of wantedNames(request)) {
+    names.forEach((name) => namesIn(discovered, repo).add(name));
+  }
+  const batch = (request as { batch?: unknown }).batch;
+  for (const repo of historyRepos(planBatch(batch))) {
+    namesIn(discovered, repo).add('_version').add('_ts');
+  }
+  return discovered;
+}
+
 /** Encode `request` for a server that registers every name into `known`; the declared repositories. */
 export async function sendRegistering(request: object, known: Known = new Map()): Promise<string[]> {
+  for (const [repo, names] of discoverNames(request)) {
+    names.forEach((name) => namesIn(known, repo).add(name));
+  }
   const cache = cacheWith(known);
   const server: DictionaryTransport = {
     dump: async (_db, repo) => snapshotOf(known, repo),
@@ -68,11 +97,12 @@ export async function sendRegistering(request: object, known: Known = new Map())
   return declared;
 }
 
-/** Why the request is not sent when only `known` exists and nobody may register. */
-async function refusal(request: object, known: Known): Promise<unknown> {
+/** Why the request is not sent when only `known` exists and nobody may register; the refused names go to `denied`. */
+async function refusal(request: object, known: Known, denied: Known): Promise<unknown> {
   const server: DictionaryTransport = {
     dump: async (_db, repo) => snapshotOf(known, repo),
-    touch: async () => {
+    touch: async (_db, repo, names) => {
+      names.forEach((name) => namesIn(denied, repo).add(name));
       throw new ShamirDbError('access_denied', 'nobody may register a name');
     },
   };
@@ -87,8 +117,11 @@ async function refusal(request: object, known: Known): Promise<unknown> {
 export async function namesOfRequest(request: object): Promise<NamesOfRequest> {
   const asked: Known = new Map();
   const declared = await sendRegistering(request, asked);
-  let written: Known = new Map();
-  for (let error = await refusal(request, written); error !== undefined; error = await refusal(request, written)) {
+  const written: Known = new Map();
+  for (;;) {
+    const denied: Known = new Map();
+    const error = await refusal(request, written, denied);
+    if (error === undefined) break;
     if (error instanceof DictionaryFieldError) {
       // Only this name has to exist, as in a subscription of a request that writes nothing.
       const { field } = error;
@@ -99,7 +132,9 @@ export async function namesOfRequest(request: object): Promise<NamesOfRequest> {
       }
       namesIn(written, owner[0]).add(field);
     } else if (error instanceof ShamirDbError && error.code === 'access_denied') {
-      written = asked;
+      // Each operation registers its own names; those that only read may miss theirs.
+      if (denied.size === 0) throw error;
+      denied.forEach((names, repo) => names.forEach((name) => namesIn(written, repo).add(name)));
     } else {
       throw error;
     }

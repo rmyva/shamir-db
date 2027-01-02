@@ -316,10 +316,7 @@ export class Batch {
     return this;
   }
 
-  /**
-   * Override `return_all`. Omitted when true (default); emitted as
-   * `false` only when explicitly set to `false`.
-   */
+  /** Set `return_all`; unset remains omitted, explicit values are serialized. */
   returnAll(b: boolean): this {
     this.returnAllExplicit = b;
     return this;
@@ -388,7 +385,7 @@ export class Batch {
       req.durability = this.durabilityValue;
     if (this.indexVisibilityValue !== undefined)
       req.index_visibility = this.indexVisibilityValue;
-    if (this.returnAllExplicit === false) req.return_all = false;
+    if (this.returnAllExplicit !== undefined) req.return_all = this.returnAllExplicit;
     if (this.returnOnlyValue !== undefined) req.return_only = this.returnOnlyValue;
     if (this.limitsValue !== undefined) req.limits = this.limitsValue;
 

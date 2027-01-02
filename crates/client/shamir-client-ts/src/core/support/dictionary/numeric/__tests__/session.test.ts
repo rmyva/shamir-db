@@ -2,10 +2,13 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { DictionaryCache } from '../../dictionary-cache.js';
+import { DictionaryCache, NEVER_ISSUED_FIELD_ID } from '../../dictionary-cache.js';
 import { Query } from '../../../../builders/read/query.js';
 import { filter } from '../../../../builders/read/filter.js';
 import { createCursor } from '../../../../builders/read/cursor.js';
+import { insert } from '../../../../builders/write/write.js';
+import { Batch } from '../../../../builders/write/batch.js';
+import { subscribe } from '../../../../builders/stream/subscribe.js';
 import { NumericSession } from '../session.js';
 import { ADMIN_MEMBERS, HOLD_MEMBERS, LIST_MEMBERS } from '../service-records.js';
 import { ShamirDbError } from '../../../errors.js';
@@ -38,19 +41,20 @@ describe('NumericSession', () => {
       r: Query.from('t').where(filter.eq('age', 1)).build(),
     });
     let sent: Record<string, any> | undefined;
-    await session.send(req, async (r) => {
-      sent = wire(r, cache);
+    await session.send(req, async (r, absent) => {
+      sent = wire(r, cache, absent);
+      expect(absent.get('main')).toEqual(new Set(['age']));
       return { kind: 'batch', response: { results: {} } };
     });
-    expect(server.log).toEqual(['dump main', 'touch main age,email']);
+    expect(server.log).toEqual(['dump main', 'touch main email']);
     expect(sent!['batch'].scopes).toHaveLength(1);
   });
 
-  it('registers the history metadata names a SELECT * history read returns', async () => {
+  it('keeps history metadata fields read-only', async () => {
     const server = fakeServer();
     const session = new NumericSession(new DictionaryCache(), server);
     await session.send(execute({ r: Query.from('log').history({ order: 'asc' }).build() }), batchReply({}));
-    expect(server.log).toEqual(['dump main', 'touch main _ts,_version']);
+    expect(server.log).toEqual(['dump main']);
   });
 
   it('sends synchronously when every name is known', () => {
@@ -61,6 +65,24 @@ describe('NumericSession', () => {
       return {};
     });
     expect(sent).toBe(true);
+  });
+
+  it('a cursor read with a missing name never touches it', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    const session = new NumericSession(cache, server);
+    const request = createCursor('app', Query.from('t').where(filter.eq('missing', 1)).build(), 2);
+    let lowered: Record<string, any> | undefined;
+    let absent: ReadonlySet<string> | undefined;
+    await session.send(request, async (req, names) => {
+      absent = names.get('main');
+      lowered = wire(req, cache, names);
+      expect(absent).toEqual(new Set(['missing']));
+      return { kind: 'cursor_page', cursor_id: 10, has_more: false, page: { records: [] } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(lowered?.query.where.field).toEqual([NEVER_ISSUED_FIELD_ID]);
+    expect(cache.fieldMap('app', 'main')?.getId('missing')).toBeUndefined();
   });
 
   it('names full and projected rows, restoring the caller id', async () => {
@@ -276,7 +298,194 @@ describe('NumericSession translating once and remembering refusals', () => {
     });
   });
 
-  it('does not ask again for a refused name until another writer registers it', async () => {
+  it('reads, including projections, stay absent in a batch with a writer', async () => {
+    const server = fakeServer(['age']);
+    const cache = cacheWith(['age']);
+    const session = new NumericSession(cache, server);
+    const mixed = execute({
+      read: Query.from('t').select(['projection_missing', 'age'])
+        .where(filter.eq('filter_missing', 1)).build(),
+      write: insert('t', { age: 2 }),
+    });
+    let lowered: Record<string, any> | undefined;
+    await session.send(mixed, async (req, absent) => {
+      lowered = wire(req, cache, absent);
+      expect(absent.get('main')).toEqual(new Set(['filter_missing', 'projection_missing']));
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(lowered?.batch.queries['0'].op.where.field).toEqual([NEVER_ISSUED_FIELD_ID]);
+    expect(lowered?.batch.queries['0'].op.select.items[0].path).toEqual([NEVER_ISSUED_FIELD_ID - 1n]);
+    expect(cache.fieldMap('app', 'main')?.getId('filter_missing')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('projection_missing')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('age')).toBe(1n);
+  });
+
+  it('collects a cold dictionary write through the full dependent batch', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const batch = Batch.create('cold-dependent-write')
+      .add('marker', Query.from('items').limit(0).build())
+      .add('ins', insert('items', [{ sku: 'A1', qty: 1 }]), { after: ['marker'] });
+    let lowered: Record<string, any> | undefined;
+    await session.send({ op: 'execute', query_version: 5, db: 'app', batch: batch.build() }, async (req) => {
+      lowered = wire(req, cache);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main qty,sku']);
+    expect(lowered?.batch.queries['1'].op.records_idmsgpack).toHaveLength(1);
+    expect(cache.fieldMap('app', 'main')?.getId('qty')).toBe(1n);
+    expect(cache.fieldMap('app', 'main')?.getId('sku')).toBe(2n);
+  });
+
+  it('collects query-reference names from a cold dependent insert', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const batch = Batch.create('cold-query-reference')
+      .add('marker', Query.from('items').limit(0).build());
+    batch.add('insert', insert('items', { owner: filter.queryRef('marker', '[0].sku') }), { after: ['marker'] });
+    let lowered: Record<string, any> | undefined;
+    await session.send({ op: 'execute', query_version: 5, db: 'app', batch: batch.build() }, async (req) => {
+      lowered = wire(req, cache);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main owner,sku']);
+    expect(lowered?.batch.queries['1'].op.records_idmsgpack).toHaveLength(1);
+    expect(cache.fieldMap('app', 'main')?.getId('owner')).toBe(1n);
+    expect(cache.fieldMap('app', 'main')?.getId('sku')).toBe(2n);
+  });
+
+  it('keeps a cold for-each input absent while collecting its nested write', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const batch = Batch.create('cold-loop').add('source', Query.from('items').build());
+    batch.forEach(
+      'loop',
+      batch.handle('source').column('unprojected'),
+      'row',
+      Batch.create('inner').add('insert', insert('items', { created: filter.param('row') })),
+    );
+    let absent: ReadonlySet<string> | undefined;
+    await session.send({ op: 'execute', query_version: 5, db: 'app', batch: batch.build() }, async (req, names) => {
+      absent = names.get('main');
+      wire(req, cache, names);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main created']);
+    expect(absent).toEqual(new Set(['unprojected']));
+    expect(cache.fieldMap('app', 'main')?.getId('unprojected')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('created')).toBe(1n);
+  });
+
+  it('keeps a cold sub-batch binding absent while collecting its nested write', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const batch = Batch.create('cold-sub-batch').add('source', Query.from('items').build());
+    batch.subBatch(
+      'nested',
+      Batch.create('inner').add('insert', insert('items', { created: filter.param('bound') })),
+      { bind: { bound: batch.handle('source').first().field('unprojected') } },
+    );
+    let absent: ReadonlySet<string> | undefined;
+    await session.send({ op: 'execute', query_version: 5, db: 'app', batch: batch.build() }, async (req, names) => {
+      absent = names.get('main');
+      wire(req, cache, names);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main created']);
+    expect(absent).toEqual(new Set(['unprojected']));
+    expect(cache.fieldMap('app', 'main')?.getId('unprojected')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('created')).toBe(1n);
+  });
+
+  it.each(['for-each', 'sub-batch'] as const)('keeps a cold source reference absent in a read-only %s', async (shape) => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const session = new NumericSession(cache, server);
+    const batch = Batch.create('cold-read-only').add('source', Query.from('items').build());
+    const inner = Batch.create('inner').add('read',
+      Query.from('items').where(filter.eq('unprojected', filter.param('row'))));
+    if (shape === 'for-each') {
+      batch.forEach('nested', batch.handle('source').column('source_only'), 'row', inner);
+    } else {
+      batch.subBatch('nested', inner, {
+        bind: { row: batch.handle('source').first().field('source_only') },
+      });
+    }
+
+    let absent: ReadonlySet<string> | undefined;
+    let lowered: Record<string, any> | undefined;
+    await session.send(execute(batch.build().queries), async (req, names) => {
+      absent = names.get('main');
+      lowered = wire(req, cache, names);
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(absent).toEqual(new Set(['source_only', 'unprojected']));
+    // Unknown names count down in their order: `source_only` has the first id.
+    expect(lowered?.batch.queries['1'].op.batch.queries['0'].op.where.field)
+      .toEqual([NEVER_ISSUED_FIELD_ID - 1n]);
+    expect(cache.fieldMap('app', 'main')?.getId('source_only')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('unprojected')).toBeUndefined();
+  });
+
+  it('subscription fields are not touched beside a writer', async () => {
+    const server = fakeServer(['age']);
+    const cache = cacheWith(['age']);
+    const session = new NumericSession(cache, server);
+    let sent = false;
+    await expect(session.send(execute({
+      watch: subscribe({ table: 't', where: filter.eq('missing_status', 'paid') }),
+      write: insert('t', { brand_new: 2 }),
+    }), async () => {
+      sent = true;
+      return { kind: 'batch', response: { results: {} } };
+    })).rejects.toMatchObject({ code: 'unknown_field', field: 'missing_status' });
+    expect(server.log).toEqual(['dump main', 'touch main brand_new']);
+    expect(sent).toBe(false);
+    expect(cache.fieldMap('app', 'main')?.getId('missing_status')).toBeUndefined();
+  });
+
+  it('refreshes unknown read and projection names, then leaves them absent', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    const session = new NumericSession(cache, server);
+    const read = execute({
+      r: Query.from('t').select(['missing_projection'])
+        .where(filter.eq('missing_filter', 1)).build(),
+    });
+    let absent: ReadonlySet<string> | undefined;
+    await session.send(read, async (_req, names) => {
+      absent = names.get('main');
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(absent).toEqual(new Set(['missing_filter', 'missing_projection']));
+    expect(cache.fieldMap('app', 'main')?.getId('missing_filter')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('missing_projection')).toBeUndefined();
+  });
+
+  it('a write still touches its own name beside a read', async () => {
+    const server = fakeServer(['age']);
+    const cache = cacheWith(['age']);
+    const session = new NumericSession(cache, server);
+    await session.send(execute({
+      read: Query.from('t').select(['missing_projection'])
+        .where(filter.eq('missing_filter', 1)).build(),
+      write: insert('t', { brand_new: 2 }),
+    }), async (_req, absent) => {
+      expect(absent.get('main')).toEqual(new Set(['missing_filter', 'missing_projection']));
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main brand_new']);
+    expect(cache.fieldMap('app', 'main')?.getId('brand_new')).toBe(2n);
+    expect(cache.fieldMap('app', 'main')?.getId('missing_projection')).toBeUndefined();
+  });
+  it('reads the dictionary once per request for an absent name, until another writer registers it', async () => {
     const server = fakeServer(['age']);
     const register = server.touch.bind(server);
     server.touch = async (_db, repo, names) => {
@@ -294,7 +503,7 @@ describe('NumericSession translating once and remembering refusals', () => {
 
     await session.send(read(), send);
     await session.send(read(), send);
-    expect(server.log).toEqual(['dump main', 'touch main later', 'dump main']);
+    expect(server.log).toEqual(['dump main', 'dump main']);
 
     await register('app', 'main', ['later'], INC);
     server.log.length = 0;

@@ -305,6 +305,41 @@ const REASONS = [
       serverMax === 'none' ? null : Number(serverMax))],
 ];
 
+/** Why the server ended a live subscription. */
+class SubscriptionEndedError extends Error {
+  static [Symbol.hasInstance](error) {
+    return Error.prototype.isPrototypeOf(error) &&
+      error.name === 'SubscriptionEndedError' && error.code === 'subscription_ended';
+  }
+
+  constructor(reason) {
+    super(reason.kind === 'slow_consumer'
+      ? 'server ended the subscription after slow-consumer backpressure'
+      : 'server closed the subscription');
+    this.name = 'SubscriptionEndedError';
+    this.code = 'subscription_ended';
+    this.retryable = false;
+    this.unknownOutcome = false;
+    this.reason = reason;
+  }
+}
+
+/** The client could not retain every subscription event without losing data. */
+class SubscriptionOverflowError extends Error {
+  static [Symbol.hasInstance](error) {
+    return Error.prototype.isPrototypeOf(error) &&
+      error.name === 'SubscriptionOverflowError' && error.code === 'subscription_overflow';
+  }
+
+  constructor(maxQueuedEvents) {
+    super(`subscription queue limit ${maxQueuedEvents} exceeded; reconcile the subscription before resubscribing`);
+    this.name = 'SubscriptionOverflowError';
+    this.code = 'subscription_overflow';
+    this.retryable = false;
+    this.unknownOutcome = false;
+    this.maxQueuedEvents = maxQueuedEvents;
+  }
+}
 function typedError(error) {
   if (!(error instanceof Error)) return error;
   for (const [pattern, build] of REASONS) {
@@ -343,6 +378,8 @@ module.exports = {
     SessionAuthError,
     RestConfigError,
     QueryVersionIncompatibleError,
+    SubscriptionEndedError,
+    SubscriptionOverflowError,
     // The names `@shamir/client` gives the same conditions.
     ConnectionLostError: ConnectionClosedError,
     ShamirServerError: ServerEnvelopeError,

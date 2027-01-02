@@ -9,24 +9,21 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-import type { ShamirClient, BatchResponse, WireValue } from '../../index.js';
+import type { ShamirClient } from '../../index.js';
 import {
   Query,
   Batch,
   filter,
   select,
   write,
-  ddl,
   atVersion,
 } from '../../index.js';
 import {
-  SERVER_BIN,
   SERVER_AVAILABLE,
   HOST,
   startServer,
   connectAdmin,
   br,
-  uniqueDbName,
   setupDb,
   seed,
 } from '../e2e-harness.js';
@@ -422,22 +419,26 @@ describe.skipIf(!SERVER_AVAILABLE)(
           .history({ order: 'asc' }))
         .execute(client!, histDb));
       const fullRecs = full.results.r.records;
+      const versions = full.results.r.versions;
       expect(fullRecs.length).toBeGreaterThanOrEqual(3);
-      // revs ascend with version; find the version number of each rev.
-      const byRev: Record<number, number> = {};
-      for (const r of fullRecs) {
+      expect(versions).toBeDefined();
+      expect(versions).toHaveLength(fullRecs.length);
+      // QueryResult.versions is index-aligned with records; the fresh repo
+      // does not register _version/_ts as record fields.
+      const byRev: Record<number, number | bigint> = {};
+      fullRecs.forEach((r, index) => {
         const rev = r.rev as number;
-        const ver = r._version as number;
-        if (rev >= 1 && rev <= 3 && ver !== undefined) byRev[rev] = ver;
-      }
+        const ver = versions![index];
+        if (rev >= 1 && rev <= 3) byRev[rev] = ver;
+      });
       const v1 = byRev[1];
       const v2 = byRev[2];
       const v3 = byRev[3];
       expect(v1).toBeDefined();
       expect(v2).toBeDefined();
       expect(v3).toBeDefined();
-      expect(v1).toBeLessThanOrEqual(v2);
-      expect(v2).toBeLessThanOrEqual(v3);
+      expect(BigInt(v1!)).toBeLessThan(BigInt(v2!));
+      expect(BigInt(v2!)).toBeLessThan(BigInt(v3!));
 
       // from=v2 → rev 1 (version v1) is EXCLUDED; rev 2/3 INCLUDED.
       const fromResp = br(await Batch.create('hist-from')
