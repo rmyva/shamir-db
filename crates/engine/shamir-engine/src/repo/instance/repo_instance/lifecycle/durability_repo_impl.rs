@@ -332,7 +332,13 @@ impl RepoInstance {
                 "clean shutdown timed out before checkpoint".into(),
             ));
         }
-        handle.feed.record_clean_horizon(h).await?;
+        let stored = handle.feed.record_clean_horizon(h).await?;
+        if stored < h {
+            return Err(DbError::Storage(format!(
+                "clean shutdown checkpoint clamped: requested through {h}, \
+                 stored through {stored}; a version in the prefix is still deferred"
+            )));
+        }
         // Best-effort: unsealed counts are only counted again.
         if let Err(e) = Box::pin(self.core.seal_counts()).await {
             log::warn!("repo '{}': counts not sealed: {e}", self.name);

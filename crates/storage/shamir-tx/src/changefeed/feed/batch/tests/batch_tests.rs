@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use super::super::{
     ChangelogError, ChangelogEvent, ChangelogStore, EventBatch, GapMarker, MAX_BYTES,
 };
+use crate::changefeed::repair_pending::RepairPending;
 
 #[derive(Default)]
 struct BatchStore {
@@ -74,6 +75,7 @@ async fn serialization_error_flushes_prior_event_before_marking_gap() {
     });
     let store: Arc<dyn ChangelogStore> = fake.clone();
     let watermark = AtomicU64::new(0);
+    let pending = RepairPending::new();
     let mut batch = EventBatch::default();
     batch
         .push_encoded(
@@ -82,6 +84,7 @@ async fn serialization_error_flushes_prior_event_before_marking_gap() {
             Ok(Bytes::from_static(b"one")),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
     batch
@@ -91,6 +94,7 @@ async fn serialization_error_flushes_prior_event_before_marking_gap() {
             Err(ChangelogError::Serialize("injected".into())),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
     assert_eq!(*fake.calls.lock().unwrap(), vec![vec![1]]);
@@ -104,9 +108,10 @@ async fn serialization_error_flushes_prior_event_before_marking_gap() {
             Ok(Bytes::from_static(b"three")),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
-    batch.flush(&store, &watermark, &gap).await;
+    batch.flush(&store, &watermark, &gap, &pending).await;
     assert_eq!(*fake.calls.lock().unwrap(), vec![vec![1], vec![3]]);
     assert_eq!(watermark.load(Ordering::Acquire), 3);
 }
@@ -118,6 +123,7 @@ async fn byte_budget_splits_and_persists_oversized_event_alone() {
     let store: Arc<dyn ChangelogStore> = fake.clone();
     let watermark = AtomicU64::new(0);
     let gap = marker();
+    let pending = RepairPending::new();
     let mut batch = EventBatch::default();
     batch
         .push_encoded(
@@ -126,6 +132,7 @@ async fn byte_budget_splits_and_persists_oversized_event_alone() {
             Ok(Bytes::from(vec![1; MAX_BYTES - 17])),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
     batch
@@ -135,6 +142,7 @@ async fn byte_budget_splits_and_persists_oversized_event_alone() {
             Ok(Bytes::from_static(b"xx")),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
     batch
@@ -144,6 +152,7 @@ async fn byte_budget_splits_and_persists_oversized_event_alone() {
             Ok(Bytes::from(vec![3; MAX_BYTES])),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
     batch
@@ -153,9 +162,10 @@ async fn byte_budget_splits_and_persists_oversized_event_alone() {
             Ok(Bytes::from_static(b"four")),
             &watermark,
             &gap,
+            &pending,
         )
         .await;
-    batch.flush(&store, &watermark, &gap).await;
+    batch.flush(&store, &watermark, &gap, &pending).await;
     assert_eq!(
         *fake.calls.lock().unwrap(),
         vec![vec![1], vec![2], vec![3], vec![4]]

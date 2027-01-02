@@ -5,16 +5,18 @@
 //!
 //! When [`RepoChangefeed`]'s bounded journal channel (`try_send`) returns
 //! `Full`, the event is NOT dropped and NOT gapped: its `commit_version` is
-//! recorded in a lock-free [`RepairPending`] set (`scc::HashMap` + atomic
-//! depth/min mirrors), the event object itself stays retained by the engine
+//! recorded in a [`RepairPending`] set (an ordered `scc::TreeIndex` of
+//! unresolved versions whose first key is the oldest, plus a retry work-list
+//! and an atomic depth mirror), the event object itself stays retained by the
+//! engine
 //! (the WAL entry it derives from is retained, so the event is re-derivable),
 //! and the set's [`Notify`](tokio::sync::Notify) is woken. A background
 //! repair drainer (built by the engine, not here) later re-enqueues the
-//! event once the channel has room, then calls
-//! [`RepairPending::on_admitted`] to retire the version.
+//! event once the channel has room, leaves the version unresolved until the
+//! writer persists or gaps it, and then retires it.
 //!
-//! While any version is pending, the writer clamps every confirmation
-//! barrier below the oldest pending version
+//! While any version is unresolved, the writer clamps every confirmation
+//! barrier below the oldest unresolved version
 //! ([`RepairPending::clamp_barrier`]), so no bounded reader can be
 //! confirmed past the hole. The engine clamps its J-checkpoint ceiling the
 //! same way, so I2 retention holds the WAL segment until the repaired event
@@ -27,7 +29,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use shamir_collections::THasher;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
@@ -36,17 +37,23 @@ use super::{ChangelogEvent, JournalMsg, RepoChangefeed};
 /// Versions whose changefeed events await channel re-admission, plus the
 /// counters and wakeup signal the engine drainer coordinates through.
 ///
-/// Lock-free throughout: `scc::HashMap` guarded only by synchronous scc calls
-/// (no guard is ever held across an `.await`), with O(1)
-/// atomic mirrors for depth and the oldest pending version.
+/// One authoritative ordered index (`unresolved`) holds every deferred or
+/// admitted-in-flight version; its first key is always the oldest. A second
+/// ordered index (`retry`) tracks which unresolved versions are still
+/// eligible for a repair attempt. Reads of the oldest version are lock-free;
+/// mutations use `scc` synchronous calls that may block briefly during
+/// structural changes (no guard is ever held across an `.await`). Depth is an
+/// O(1) atomic mirror of `retry`.
 #[derive(Debug)]
 pub struct RepairPending {
-    /// Pending commit versions. Insert-unique; duplicates are no-ops.
-    map: scc::HashMap<u64, (), THasher>,
-    /// O(1) mirror of `map` (scc `len()` is banned by clippy.toml).
+    /// Unresolved commit versions (deferred or admitted-in-flight); the first
+    /// key is always the oldest.
+    unresolved: scc::TreeIndex<u64, ()>,
+    /// Subset of `unresolved` still eligible for a repair attempt (the
+    /// drainer's work list).
+    retry: scc::TreeIndex<u64, ()>,
+    /// O(1) mirror of `retry` (scc `len()` is banned by clippy.toml).
     depth: AtomicUsize,
-    /// Oldest pending version; `0` sentinel = empty set.
-    min_version: AtomicU64,
     /// Total channel-full admissions recorded (deferred, not dropped).
     channel_full_total: AtomicU64,
     /// Total events successfully (re-)enqueued after deferral.
@@ -73,9 +80,9 @@ pub struct RepairPending {
 impl RepairPending {
     pub fn new() -> Self {
         Self {
-            map: scc::HashMap::with_hasher(THasher::default()),
+            unresolved: scc::TreeIndex::new(),
+            retry: scc::TreeIndex::new(),
             depth: AtomicUsize::new(0),
-            min_version: AtomicU64::new(0),
             channel_full_total: AtomicU64::new(0),
             repaired_total: AtomicU64::new(0),
             gaps_writer_closed_total: AtomicU64::new(0),
@@ -89,32 +96,19 @@ impl RepairPending {
     /// versions are ignored (the first pending record wins). Wakes the
     /// repair drainer.
     pub fn record_channel_full(&self, version: u64) {
-        if self.map.insert_sync(version, ()).is_ok() {
+        let _ = self.unresolved.insert_sync(version, ());
+        if self.retry.insert_sync(version, ()).is_ok() {
             self.depth.fetch_add(1, Ordering::AcqRel);
-            let mut cur = self.min_version.load(Ordering::Relaxed);
-            while cur == 0 || version < cur {
-                match self.min_version.compare_exchange_weak(
-                    cur,
-                    version,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
         }
         self.channel_full_total.fetch_add(1, Ordering::Relaxed);
         self.wake.notify_one();
     }
 
     /// Retire a version after the engine drainer successfully (re-)enqueued
-    /// its event. Bumps `repaired_total`; a no-op for unknown versions.
+    /// its event. The version stays unresolved until [`Self::on_persisted`]
+    /// or a gap; bumps `repaired_total`; a no-op for unknown versions.
     pub fn on_admitted(&self, version: u64) {
-        if self.map.remove_sync(&version).is_some() {
-            self.depth.fetch_sub(1, Ordering::AcqRel);
-            self.recompute_min();
-        }
+        self.take_retry(version);
         self.repaired_total.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -124,35 +118,73 @@ impl RepairPending {
     pub fn on_writer_closed(&self, version: u64) {
         self.gaps_writer_closed_total
             .fetch_add(1, Ordering::Relaxed);
-        if self.map.remove_sync(&version).is_some() {
-            self.depth.fetch_sub(1, Ordering::AcqRel);
-            self.recompute_min();
+        self.resolve(version);
+    }
+
+    /// Writer acknowledgement: `version` was persisted or gapped, so it no
+    /// longer holds a confirmation barrier back.
+    pub fn on_persisted(&self, version: u64) {
+        if self.unresolved.is_empty() {
+            return;
+        }
+        self.resolve(version);
+    }
+
+    /// Remove `version` from the retry work-list; `true` when it was
+    /// retry-eligible. The version stays in `unresolved`.
+    fn take_retry(&self, version: u64) -> bool {
+        if !self.retry.remove_sync(&version) {
+            return false;
+        }
+        self.depth.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        run_admission_hook();
+        true
+    }
+
+    /// Retire a version from both `retry` and `unresolved`.
+    fn resolve(&self, version: u64) -> bool {
+        let _ = self.take_retry(version);
+        if !self.unresolved.remove_sync(&version) {
+            return false;
+        }
+        #[cfg(test)]
+        run_retire_hook();
+        true
+    }
+
+    /// Restore a version to the retry work-list after a Full admission
+    /// attempt. The version never left `unresolved`.
+    fn restore_retry(&self, version: u64) {
+        if self.retry.insert_sync(version, ()).is_ok() {
+            self.depth.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// Oldest pending version, or `None` when the set is empty. O(1) atomic
-    /// load; `0` sentinel maps to `None`.
+    /// Oldest unresolved version, or `None` when none: the first key of the
+    /// ordered index (O(log n), lock-free read), never a stale mirror.
     pub fn min_pending(&self) -> Option<u64> {
-        match self.min_version.load(Ordering::Acquire) {
-            0 => None,
-            v => Some(v),
-        }
+        let guard = scc::Guard::new();
+        let min = self
+            .unresolved
+            .range(0u64.., &guard)
+            .next()
+            .map(|(k, _)| *k);
+        #[cfg(test)]
+        run_min_pause_hook();
+        min
     }
 
-    /// Number of pending versions. O(1) atomic mirror load.
+    /// Number of deferred (retry-eligible) versions. O(1) atomic mirror load.
     pub fn depth(&self) -> usize {
         self.depth.load(Ordering::Acquire)
     }
 
-    /// All pending versions, unordered. Synchronous collect; callers are
-    /// synchronous contexts only.
+    /// All retry-eligible (not yet admitted) versions, ascending. Synchronous
+    /// collect; callers are synchronous contexts only.
     pub fn snapshot(&self) -> Vec<u64> {
-        let mut out = Vec::new();
-        self.map.iter_sync(|k, _| {
-            out.push(*k);
-            true
-        });
-        out
+        let guard = scc::Guard::new();
+        self.retry.iter(&guard).map(|(k, _)| *k).collect()
     }
 
     /// Wake signal the engine repair drainer waits on.
@@ -167,7 +199,7 @@ impl RepairPending {
         self.clamp_disabled.load(Ordering::Relaxed)
     }
 
-    /// Clamp a confirmation barrier below the oldest pending version so no
+    /// Clamp a confirmation barrier below the oldest unresolved version so no
     /// reader is confirmed across the pending hole.
     pub fn clamp_barrier(&self, w: u64) -> u64 {
         if self.clamp_disabled.load(Ordering::Relaxed) {
@@ -202,16 +234,6 @@ impl RepairPending {
         self.repair_mismatch_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Recompute `min_version` from the map. Synchronous scc iteration.
-    fn recompute_min(&self) {
-        let mut m = 0u64;
-        self.map.iter_sync(|k, _| {
-            m = if m == 0 { *k } else { m.min(*k) };
-            true
-        });
-        self.min_version.store(m, Ordering::Release);
-    }
-
     /// TEST-ONLY negative-control seam: disables the barrier clamp
     /// ([`RepairPending::clamp_barrier`]) AND the engine drainer's
     /// truncation-ceiling clamp ([`RepoChangefeed::repair_ceiling_clamp`]) so
@@ -234,10 +256,7 @@ impl RepairPending {
     /// - [`RepairPending::on_unrepairable`] — WAL entry no longer derivable,
     ///   engine declares the gap and counts the reason itself.
     pub fn on_unrepairable(&self, version: u64) {
-        if self.map.remove_sync(&version).is_some() {
-            self.depth.fetch_sub(1, Ordering::AcqRel);
-            self.recompute_min();
-        }
+        self.resolve(version);
     }
 }
 
@@ -288,12 +307,21 @@ impl RepoChangefeed {
     /// was admitted to the channel; `false` on `Full` (recorded for repair)
     /// or `Closed` (gap marked).
     pub(super) fn journal_enqueue_impl(&self, event: &Arc<ChangelogEvent>) -> bool {
+        self.journal_enqueue_inner(event, false)
+    }
+
+    fn journal_enqueue_inner(&self, event: &Arc<ChangelogEvent>, tracked: bool) -> bool {
+        let version = event.commit_version;
+        let prepared = tracked && self.repair_pending.take_retry(version);
         match self
             .journal_tx
             .try_send(JournalMsg::Event(Arc::clone(event)))
         {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(JournalMsg::Event(ev))) => {
+                if prepared {
+                    self.repair_pending.restore_retry(version);
+                }
                 let n = self.journal_dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 self.repair_pending.record_channel_full(ev.commit_version);
                 log::warn!(
@@ -304,6 +332,7 @@ impl RepoChangefeed {
                 false
             }
             Err(mpsc::error::TrySendError::Closed(JournalMsg::Event(ev))) => {
+                // `resolve` in `on_writer_closed` removes it from both sets.
                 self.mark_gap(ev.commit_version);
                 self.repair_pending.on_writer_closed(ev.commit_version);
                 false
@@ -315,9 +344,10 @@ impl RepoChangefeed {
     /// Enqueue without awaiting and report admission. Returns `true` when the
     /// event entered the journal channel; `false` on channel-full (the event
     /// was recorded in the repair-pending set for deferred re-enqueue) or on
-    /// a closed writer (a gap was marked).
+    /// a closed writer (a gap was marked). The version is tracked in-flight
+    /// until the writer persists or gaps it.
     pub fn journal_enqueue_tracked(&self, event: &Arc<ChangelogEvent>) -> bool {
-        self.journal_enqueue_impl(event)
+        self.journal_enqueue_inner(event, true)
     }
 
     /// Repair-pending coordination surface for the engine drainer.
@@ -325,12 +355,13 @@ impl RepoChangefeed {
         &self.repair_pending
     }
 
-    /// Oldest version deferred by a full journal channel, if any.
+    /// Oldest unresolved version, or `None` when none: first key of the
+    /// unresolved index, including admitted repairs until persisted or gapped.
     pub fn repair_pending_min(&self) -> Option<u64> {
         self.repair_pending.min_pending()
     }
 
-    /// Truncation-ceiling clamp source for the drainer: the oldest pending
+    /// Truncation-ceiling clamp source for the drainer: the oldest unresolved
     /// version, unless the negative-control seam disabled the clamp.
     pub fn repair_ceiling_clamp(&self) -> Option<u64> {
         if self.repair_pending.clamp_disabled() {
@@ -350,4 +381,62 @@ impl RepoChangefeed {
     pub fn bump_repair_mismatch(&self) {
         self.repair_pending.bump_repair_mismatch();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RETIRE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static ADMISSION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static MIN_PAUSE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_retire_hook() {
+    let hook = RETIRE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_admission_hook() {
+    let hook = ADMISSION_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_min_pause_hook() {
+    let hook = MIN_PAUSE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// TEST-ONLY seam: install a hook on the current thread that runs inside
+/// `RepairPending::resolve` after the version leaves `unresolved`, then run `f`.
+#[cfg(test)]
+pub(crate) fn with_retire_hook<R>(hook: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> R {
+    RETIRE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    f()
+}
+
+/// TEST-ONLY seam: install a hook on the current thread that runs inside
+/// `RepairPending::take_retry` after the version leaves `retry`, then run `f`.
+#[cfg(test)]
+pub(crate) fn with_admission_hook<R>(hook: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> R {
+    ADMISSION_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    f()
+}
+
+/// TEST-ONLY seam: install a hook on the current thread that runs inside
+/// `RepairPending::min_pending` after the first-key read, then run `f`.
+#[cfg(test)]
+pub(crate) fn with_min_pause_hook<R>(hook: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> R {
+    MIN_PAUSE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    f()
 }

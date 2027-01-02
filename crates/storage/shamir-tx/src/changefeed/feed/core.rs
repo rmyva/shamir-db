@@ -75,7 +75,7 @@ pub(crate) enum JournalMsg {
     CleanHorizon {
         through: u64,
         horizon: Arc<AtomicU64>,
-        ack: oneshot::Sender<Result<(), ChangelogError>>,
+        ack: oneshot::Sender<Result<u64, ChangelogError>>,
     },
     Cut {
         through: u64,
@@ -414,10 +414,16 @@ impl RepoChangefeed {
     /// A checkpoint covers the sampled settled prefix. Any unresolved version
     /// in that prefix must already have a durable journal event or persisted
     /// gap before J advances.
+    ///
+    /// Returns the horizon that was actually stored (after the repair-pending
+    /// clamp and the monotonic max). It may be below `through` while a version
+    /// in the requested prefix is still deferred; callers that certify
+    /// completeness MUST compare it with `through`.
+    ///
     /// cancel-safe: NO — after admission the writer owns the request. A closed
     /// acknowledgement suppresses a not-yet-started J put, but an in-flight
     /// backend write may finish; cancellation never acknowledges durability.
-    pub async fn record_clean_horizon(&self, through: u64) -> DbResult<()> {
+    pub async fn record_clean_horizon(&self, through: u64) -> DbResult<u64> {
         let (ack, result) = oneshot::channel();
         self.journal_tx
             .send(JournalMsg::CleanHorizon {
@@ -723,7 +729,9 @@ pub(crate) async fn journal_writer_loop(
                 )
                 .await;
         }
-        batch.flush(&store, &last_persisted_version, &gap).await;
+        batch
+            .flush(&store, &last_persisted_version, &gap, &repair_pending)
+            .await;
 
         if shutdown.load(Ordering::SeqCst) {
             drain_and_persist(
@@ -767,7 +775,9 @@ pub(crate) async fn drain_and_persist(
             )
             .await;
     }
-    batch.flush(store, last_persisted_version, gap).await;
+    batch
+        .flush(store, last_persisted_version, gap, repair_pending)
+        .await;
     gap.persist(store).await;
 }
 
@@ -794,12 +804,13 @@ pub(super) async fn process_journal_msg(
                 if ack.is_closed() {
                     return Err(ChangelogError::Cancelled);
                 }
+                let through = repair_pending.clamp_barrier(through);
                 let through = through.max(horizon.load(Ordering::Acquire));
                 store
                     .put(clean_horizon_key(), encode_clean_horizon(through))
                     .await?;
                 horizon.store(through, Ordering::Release);
-                Ok(())
+                Ok(through)
             }
             .await;
             // Cancellation means the caller no longer wants the acknowledgement.

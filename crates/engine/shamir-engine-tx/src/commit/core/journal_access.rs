@@ -175,7 +175,13 @@ impl RepoCore {
         let j = handle.feed.clean_horizon();
         if h > j {
             handle.feed.record_recovery_gap(j + 1, h).await?;
-            handle.feed.record_clean_horizon(h).await?;
+            let stored = handle.feed.record_clean_horizon(h).await?;
+            if stored < h {
+                return Err(DbError::Storage(format!(
+                    "legacy cold-start checkpoint clamped: requested through {h}, \
+                     stored through {stored}; a version in the prefix is still deferred"
+                )));
+            }
         }
         // Only AFTER every recovery/certification I/O succeeded. Missing WAL
         // predecessors may be aborted, in durable history, or unknown: the gap

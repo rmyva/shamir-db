@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::{Repo, Store};
 use shamir_tx::changefeed::{
@@ -13,6 +14,11 @@ use shamir_types::codecs::interned::query_value_to_inner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
+use crate::meta::repo_identity::{load_state, LifecycleState};
+use crate::repo::durability_policy::{
+    DurabilityPolicy, ReplicationServe, RetentionOverflow, WalCommitTier,
+    DEFAULT_WAL_RETENTION_MAX_BYTES,
+};
 use crate::repo::{BoxRepo, RepoInstance};
 use crate::table::TableConfig;
 use crate::tx::IsolationLevel;
@@ -183,4 +189,88 @@ async fn gap_without_j_recertifies_idempotently_and_bad_j_refuses_recovery() {
         .unwrap();
     let repo = open(&backing);
     assert!(repo.recover_v2_inflight().await.is_err());
+}
+
+// A repair-pending version in the prefix refuses the Clean certificate:
+// `finish_clean_shutdown` must reject the clamped checkpoint, and the
+// lifecycle record stays Armed under `CompletedReseed` serving.
+#[tokio::test]
+async fn clean_shutdown_refuses_to_certify_past_a_deferred_version() {
+    let backing = Arc::new(InMemoryRepo::new());
+    let repo = RepoInstance::new(
+        "clamped-shutdown".into(),
+        BoxRepo::InMemory(backing.clone()),
+        vec![TableConfig::new("items")],
+    );
+    // CompletedReseed: the Clean certificate WOULD be written if the
+    // checkpoint succeeded.
+    repo.set_durability(DurabilityPolicy::new(
+        WalCommitTier::Buffered,
+        DEFAULT_WAL_RETENTION_MAX_BYTES,
+        RetentionOverflow::RefuseWrites,
+        ReplicationServe::CompletedReseed,
+    ))
+    .unwrap();
+    // No background pass may retire the injected version before the checkpoint.
+    repo.disable_background_drainer_for_test();
+    repo.recover_v2_inflight().await.unwrap();
+    repo.ensure_replication_armed().await.unwrap();
+    let h = commit(&repo).await;
+
+    // Establish completed event persistence before injecting.
+    {
+        let handle = repo.changefeed().await.unwrap();
+        handle.feed.flush_hint();
+        for _ in 0..10_000 {
+            if handle.feed.last_persisted_version() >= h {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            handle.feed.last_persisted_version() >= h,
+            "event {h} must be persisted before the pending injection"
+        );
+        // Inject the channel-full state: version h is repair-pending.
+        handle.feed.repair_pending().record_channel_full(h);
+    }
+
+    // Exercise `finish_clean_shutdown` directly: no `flush_buffers` drain
+    // that could retire the injected version before the checkpoint.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let result = repo.finish_clean_shutdown(deadline).await;
+    let error = result.expect_err("a clamped checkpoint must refuse the Clean certificate");
+    let message = match error {
+        DbError::Storage(message) => message,
+        other => panic!("a clamped checkpoint is a storage error: {other:?}"),
+    };
+    assert!(
+        message.contains("clamped"),
+        "the error must name the clamp: {message}"
+    );
+    assert!(
+        message.contains(&format!("requested through {h}")),
+        "the error must name the requested horizon: {message}"
+    );
+    let stored: u64 = message
+        .split("stored through ")
+        .nth(1)
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("the error must name the stored horizon: {message}"));
+    assert!(
+        stored < h,
+        "the stored horizon {stored} must stay below the deferred version {h}"
+    );
+
+    // The lifecycle record stays Armed: no Clean certificate was written.
+    let store = repo.tx_info_store().await.unwrap();
+    let state = load_state(&store).await.unwrap();
+    assert_eq!(
+        state,
+        Some(LifecycleState::Armed),
+        "a clamped checkpoint must not write the Clean certificate"
+    );
+    stop_writer(&repo).await;
+    drop(repo);
 }

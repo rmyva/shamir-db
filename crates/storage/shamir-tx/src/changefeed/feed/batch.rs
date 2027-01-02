@@ -26,6 +26,7 @@ impl EventBatch {
         store: &Arc<dyn ChangelogStore>,
         watermark: &AtomicU64,
         gap: &GapMarker,
+        pending: &RepairPending,
     ) {
         if self.items.is_empty() {
             return;
@@ -37,13 +38,16 @@ impl EventBatch {
             match results.next() {
                 Some(Ok(())) => {
                     watermark.fetch_max(event.commit_version, Ordering::Release);
+                    pending.on_persisted(event.commit_version);
                 }
                 Some(Err(error)) => {
                     gap.mark_gap(event.commit_version);
+                    pending.on_persisted(event.commit_version);
                     log::warn!("changefeed writer: journal put failed for repo {} commit_version {}: {error}", event.repo, event.commit_version);
                 }
                 None => {
                     gap.mark_gap(event.commit_version);
+                    pending.on_persisted(event.commit_version);
                     log::warn!(
                         "changefeed writer: batch omitted result for commit_version {}",
                         event.commit_version
@@ -69,11 +73,11 @@ impl EventBatch {
         match msg {
             JournalMsg::Event(event) => {
                 let encoded = serialize_event(&event);
-                self.push_encoded(store, event, encoded, watermark, gap)
+                self.push_encoded(store, event, encoded, watermark, gap, pending)
                     .await;
             }
             control => {
-                self.flush(store, watermark, gap).await;
+                self.flush(store, watermark, gap, pending).await;
                 process_journal_msg(store, control, watermark, gap, confirmed, notify, pending)
                     .await;
             }
@@ -89,12 +93,14 @@ impl EventBatch {
         encoded: Result<Bytes, ChangelogError>,
         watermark: &AtomicU64,
         gap: &GapMarker,
+        pending: &RepairPending,
     ) {
         let value = match encoded {
             Ok(value) => value,
             Err(error) => {
-                self.flush(store, watermark, gap).await;
+                self.flush(store, watermark, gap, pending).await;
                 gap.mark_gap(event.commit_version);
+                pending.on_persisted(event.commit_version);
                 log::warn!("changefeed writer: {error}; dropping journal entry");
                 return;
             }
@@ -104,7 +110,7 @@ impl EventBatch {
         if !self.items.is_empty()
             && (self.items.len() >= MAX_EVENTS || self.bytes.saturating_add(size) > MAX_BYTES)
         {
-            self.flush(store, watermark, gap).await;
+            self.flush(store, watermark, gap, pending).await;
         }
         // An oversized event is persisted alone, rather than rejected or
         // combined with another event; the budget bounds multi-event batches.
@@ -112,7 +118,7 @@ impl EventBatch {
         self.items.push((key, value));
         self.events.push(event);
         if self.items.len() >= MAX_EVENTS || self.bytes >= MAX_BYTES {
-            self.flush(store, watermark, gap).await;
+            self.flush(store, watermark, gap, pending).await;
         }
     }
 }

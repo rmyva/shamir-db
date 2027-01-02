@@ -1,20 +1,24 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::task::Poll;
+use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures::poll;
 use shamir_types::access::Actor;
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
 use super::super::{
     drain_and_persist, gap_marker_key, journal_writer_loop, version_key, ChangelogError,
     ChangelogEvent, ChangelogStore, GapMarker, JournalMsg, RepairPending, RepoChangefeed,
     BROADCAST_CAPACITY,
+};
+use crate::changefeed::repair_pending::{
+    with_admission_hook, with_min_pause_hook, with_retire_hook,
 };
 
 #[derive(Default)]
@@ -629,4 +633,308 @@ async fn rv_56651c4a_failed_high_version_does_not_advance_watermark() {
     assert_eq!(*fake.batches.lock().unwrap(), vec![vec![9, 10]]);
     assert_eq!(feed.last_persisted_version(), 9);
     assert_eq!(feed.first_gap_version(), 10);
+}
+
+#[test]
+fn repair_pending_min_never_loses_a_racing_insert() {
+    let pending = Arc::new(RepairPending::new());
+    pending.record_channel_full(10);
+    assert_eq!(pending.min_pending(), Some(10));
+
+    let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let retiring = Arc::clone(&pending);
+    let worker = thread::spawn(move || {
+        with_retire_hook(
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+            || retiring.on_unrepairable(10),
+        );
+    });
+
+    entered_rx.recv().unwrap();
+    pending.record_channel_full(11);
+    let during = (pending.min_pending(), pending.depth());
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+
+    assert_eq!(
+        during.0,
+        Some(11),
+        "a raced insert must be the pending minimum while retirement is in flight"
+    );
+    assert_eq!(during.1, 1);
+    assert_eq!(pending.min_pending(), Some(11));
+    assert_eq!(pending.depth(), 1);
+    assert_eq!(pending.snapshot(), vec![11]);
+}
+
+#[tokio::test]
+async fn repaired_event_behind_barrier_is_not_confirmed_before_persistence() {
+    let fake = Arc::new(BarrierStore::default());
+    fake.hold_ten.store(true, Ordering::Release);
+    let store: Arc<dyn ChangelogStore> = fake.clone();
+    let (feed, rx) = fixture(4);
+
+    // 10 deferred; a reader queues Barrier(10), then the repair is queued
+    // behind it and admitted.
+    feed.repair_pending().record_channel_full(10);
+    feed.journal_tx.try_send(JournalMsg::Barrier(10)).unwrap();
+    assert!(feed.journal_enqueue_tracked(&Arc::new(event(10))));
+    feed.repair_pending().on_admitted(10);
+    // 11 defers while 10 is still in-flight behind the barrier.
+    feed.repair_pending().record_channel_full(11);
+
+    let writer = writer(&feed, rx, store.clone());
+    tokio::pin!(writer);
+    // Processes Barrier(10), then blocks in put(10) on hold_ten.
+    assert!(poll!(writer.as_mut()).is_pending());
+    assert_eq!(
+        feed.confirmed_through.load(Ordering::Acquire),
+        9,
+        "a barrier must not confirm a repaired event queued behind it"
+    );
+    assert!(!fake.rows.lock().unwrap().contains_key(&version_key(10)));
+    let before = feed.read_from_bounded(&store, 10, 8, 9).await;
+    assert!(before.events.is_empty());
+    assert_eq!(before.gap_at, None);
+
+    fake.release_ten.notify_one();
+    // Persists 10, clears its in-flight record, and parks on an empty channel.
+    assert!(poll!(writer.as_mut()).is_pending());
+    assert!(fake.rows.lock().unwrap().contains_key(&version_key(10)));
+    assert_eq!(feed.repair_pending().min_pending(), Some(11));
+
+    // Barrier(11) now confirms only through 10: 11 is still deferred.
+    feed.journal_tx.try_send(JournalMsg::Barrier(11)).unwrap();
+    assert!(poll!(writer.as_mut()).is_pending());
+    assert_eq!(
+        feed.confirmed_through.load(Ordering::Acquire),
+        10,
+        "a barrier must stop below the still-deferred version 11"
+    );
+    let after = feed.read_from_bounded(&store, 10, 8, 10).await;
+    assert_eq!(after.events, vec![event(10)]);
+    assert_eq!(after.gap_at, None);
+
+    feed.shutdown();
+    assert!(poll!(writer.as_mut()).is_ready());
+}
+
+#[tokio::test]
+async fn failed_admission_keeps_version_in_the_confirmed_ceiling() {
+    let store: Arc<dyn ChangelogStore> = Arc::new(BarrierStore::default());
+    let (feed, mut rx) = fixture(1);
+    let feed = Arc::new(feed);
+
+    feed.repair_pending().record_channel_full(10);
+    feed.repair_pending().record_channel_full(11);
+    // Fill the only channel slot so the tracked retry hits Full.
+    feed.journal_tx.try_send(JournalMsg::Barrier(10)).unwrap();
+
+    // The repair pauses after 10 leaves the retry set (it stays unresolved).
+    let (repair_entered_tx, repair_entered_rx) = std_mpsc::channel::<()>();
+    let (repair_release_tx, repair_release_rx) = std_mpsc::channel::<()>();
+    let repairing = Arc::clone(&feed);
+    let repair = thread::spawn(move || {
+        with_admission_hook(
+            move || {
+                repair_entered_tx.send(()).unwrap();
+                repair_release_rx.recv().unwrap();
+            },
+            || {
+                assert!(!repairing.journal_enqueue_tracked(&Arc::new(event(10))));
+            },
+        );
+    });
+    repair_entered_rx.recv().unwrap();
+
+    // The reader pauses after its first-key read.
+    let (min_entered_tx, min_entered_rx) = std_mpsc::channel::<()>();
+    let (min_release_tx, min_release_rx) = std_mpsc::channel::<()>();
+    let observing = Arc::clone(&feed);
+    let reader = thread::spawn(move || {
+        with_min_pause_hook(
+            move || {
+                min_entered_tx.send(()).unwrap();
+                min_release_rx.recv().unwrap();
+            },
+            || observing.repair_pending().clamp_barrier(10),
+        )
+    });
+    min_entered_rx.recv().unwrap();
+
+    // Full + restore happen while the reader holds a stale first read.
+    repair_release_tx.send(()).unwrap();
+    repair.join().unwrap();
+
+    min_release_tx.send(()).unwrap();
+    let clamp = reader.join().unwrap();
+    assert_eq!(
+        clamp, 9,
+        "the confirmed ceiling must stay below the unresolved version 10"
+    );
+
+    // The queued barrier must not confirm past 10 either.
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    assert_eq!(
+        feed.confirm_through(10, Duration::ZERO).await,
+        9,
+        "the barrier must stop below the still-unresolved version 10"
+    );
+}
+
+#[tokio::test]
+async fn clean_horizon_does_not_certify_past_a_deferred_version() {
+    let store: Arc<dyn ChangelogStore> = Arc::new(BarrierStore::default());
+    let (feed, mut rx) = fixture(4);
+    feed.repair_pending().record_channel_full(10);
+
+    // (a) The clamp holds the stored horizon below 10 and the ack names it.
+    let (ack, ack_rx) = oneshot::channel();
+    feed.journal_tx
+        .try_send(JournalMsg::CleanHorizon {
+            through: 15,
+            horizon: feed.clean_horizon.clone(),
+            ack,
+        })
+        .unwrap();
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    let stored = ack_rx.await.unwrap().unwrap();
+    assert_eq!(stored, feed.clean_horizon());
+    assert!(
+        stored < 10,
+        "the clean horizon must not certify past the deferred version 10"
+    );
+
+    // (b) Repair 10 through the writer, then the same request stores 15.
+    feed.journal_enqueue(&Arc::new(event(10)));
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    let (ack, ack_rx) = oneshot::channel();
+    feed.journal_tx
+        .try_send(JournalMsg::CleanHorizon {
+            through: 15,
+            horizon: feed.clean_horizon.clone(),
+            ack,
+        })
+        .unwrap();
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    let stored = ack_rx.await.unwrap().unwrap();
+    assert_eq!(stored, 15);
+    assert_eq!(feed.clean_horizon(), 15);
+}
+
+#[tokio::test]
+async fn racing_retirement_and_deferral_hold_the_barrier_below_the_deferred_version() {
+    let store: Arc<dyn ChangelogStore> = Arc::new(BarrierStore::default());
+    let (feed, mut rx) = fixture(8);
+
+    // 10 deferred; 11 is recorded while 10's retirement is in flight.
+    feed.repair_pending().record_channel_full(10);
+    let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+    let (release_tx, release_rx) = std_mpsc::channel::<()>();
+    let retiring = Arc::clone(&feed.repair_pending);
+    let worker = thread::spawn(move || {
+        with_retire_hook(
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+            || retiring.on_unrepairable(10),
+        );
+    });
+    entered_rx.recv().unwrap();
+    feed.repair_pending().record_channel_full(11);
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+
+    // 10 is fully retired; 11 is deferred: the ceiling must hold below 11.
+    feed.journal_tx.try_send(JournalMsg::Barrier(11)).unwrap();
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    assert_eq!(
+        feed.confirmed_through.load(Ordering::Acquire),
+        10,
+        "the barrier must stop below the still-deferred version 11"
+    );
+    let read = feed.read_from_bounded(&store, 10, 8, 10).await;
+    assert!(read.events.is_empty());
+    assert_eq!(read.gap_at, None);
+
+    // Repair 11: enqueue and persist it, then the next barrier confirms it.
+    feed.journal_enqueue(&Arc::new(event(11)));
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    assert_eq!(feed.repair_pending().min_pending(), None);
+
+    feed.journal_tx.try_send(JournalMsg::Barrier(11)).unwrap();
+    drain_and_persist(
+        &mut rx,
+        &store,
+        &feed.last_persisted_version,
+        &feed.gap,
+        &feed.confirmed_through,
+        &feed.barrier_notify,
+        &feed.repair_pending,
+    )
+    .await;
+    assert_eq!(
+        feed.confirmed_through.load(Ordering::Acquire),
+        11,
+        "after 11 is persisted the next barrier confirms it"
+    );
 }
