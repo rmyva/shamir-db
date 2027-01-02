@@ -191,7 +191,9 @@ impl Parser<'_> {
         let form = number_form(text).ok_or_else(|| self.broken("a number is not valid JSON"))?;
         if form == NumberForm::Integer && text != "-0" {
             return match text.parse::<i64>() {
-                Ok(value) if value.abs() <= MAX_SAFE_INTEGER => Ok(Json::Int(value)),
+                Ok(value) if value.unsigned_abs() <= MAX_SAFE_INTEGER.unsigned_abs() => {
+                    Ok(Json::Int(value))
+                }
                 _ => Err(self.fail(
                     NamedErrorKind::Shape,
                     "an integer beyond +-(2^53-1) is written as text: {\"$i64\": \"...\"} or \

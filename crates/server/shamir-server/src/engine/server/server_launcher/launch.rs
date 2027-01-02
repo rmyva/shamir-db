@@ -21,6 +21,7 @@ use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::storage::storage_membuffer::ReadCacheBudget;
 use shamir_db::ShamirDb;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -668,6 +669,7 @@ impl ServerLauncher {
             phase = "listeners",
             "startup phase 'listeners' started (data ports, then observability)"
         );
+        let (jack_metrics_ready_tx, jack_metrics_ready) = watch::channel(false);
         let listener_env = ListenerEnv {
             config: &config,
             identity: &identity,
@@ -685,6 +687,7 @@ impl ServerLauncher {
             meta: &meta,
             handler_concrete: &handler_concrete,
             response_budget: &byte_budget,
+            jack_metrics_ready,
             conn_tasks: &conn_tasks,
         };
         let spawned = on_heap(|| spawn_listeners(&listener_env, &shutdown_token)).await;
@@ -768,6 +771,7 @@ impl ServerLauncher {
         );
         // Record what the data-path bound to — `/info` surfaces this.
         observability_state.set_bound_addrs(bound_addrs.iter().filter_map(|a| *a).collect());
+        let metrics_jack_enabled = config.security.jack_listener.enabled;
         let observability_result = on_heap(|| {
             start_metrics(
                 &config.observability,
@@ -778,6 +782,14 @@ impl ServerLauncher {
             )
         })
         .await;
+        if observability_result.is_ok() {
+            if metrics_jack_enabled {
+                // JACK is still behind its readiness gate. Seed only after the
+                // actual start_metrics path installed/adopted the recorder.
+                crate::server::jack::register_zero_metrics();
+            }
+            let _ = jack_metrics_ready_tx.send(true);
+        }
         let (observability, metrics_only) = match observability_result {
             Ok(handles) => handles,
             Err(error) => {

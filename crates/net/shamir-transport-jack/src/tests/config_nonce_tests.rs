@@ -15,7 +15,10 @@ use mcp_jack::encryption::SessionLimits;
 use mcp_jack::server::nonce::{NonceAdmissionError, NonceDecision};
 use tokio::sync::Semaphore;
 
-use super::integration_support::PATIENCE;
+use super::integration_support::{
+    auth_line, expect_continue_head, required_limits, signed_request, wall_seconds, Dispatch,
+    PipeServer, PATIENCE,
+};
 use crate::admission::{AddressAdmission, AddressRefusal, KeyAdmission};
 use crate::server::collect_body;
 use crate::{
@@ -558,6 +561,106 @@ fn an_expired_nonce_gives_its_slots_back() {
             Ok(NonceDecision::Recorded)
         );
     }
+}
+
+#[tokio::test]
+async fn unknown_and_inactive_at_head_each_run_rejected_verification() {
+    let server = PipeServer::new(required_limits(), Dispatch::default());
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"jack.session.open","arguments":{{"suite":"enc1","public_key":"{}"}}}}}}"#,
+        mcp_jack::encoding::encode_b64url(&[7; 32]),
+    );
+
+    // An unknown key takes the dummy-key verification path but can never be audited.
+    let unknown_auth = auth_line(&mcp_jack::encoding::encode_b64url(&[9; 32]), wall_seconds());
+    let mut unknown = server.connect(1, 8192);
+    unknown
+        .send(expect_continue_head(&unknown_auth, &body))
+        .await;
+    unknown.continue_signal().await;
+    unknown.send(&body).await;
+    assert!(unknown.reply().await.starts_with("HTTP/1.1 401 "));
+    assert_eq!(
+        unknown.end().await,
+        [crate::JackServerEvent::AuthenticationRefused(
+            crate::JackAuthenticationRefusal::UnknownKey
+        )]
+    );
+    assert_eq!(server.rejected_verification_checks(), 1);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 0);
+
+    // This registered key is already inactive when its head is classified. Its valid signature
+    // is verified and audited, while the response remains indistinguishable from an unknown key.
+    server.set_active(false);
+    let request = signed_request(&*server.signer, &body);
+    let (signed_head, signed_body) = request.split_once("\r\n\r\n").unwrap();
+    let head = signed_head.replacen(
+        "Content-Length:",
+        "Expect: 100-continue\r\nContent-Length:",
+        1,
+    );
+    let mut inactive = server.connect(2, 8192);
+    inactive.send(format!("{head}\r\n\r\n")).await;
+    inactive.continue_signal().await;
+    inactive.send(signed_body).await;
+    assert!(inactive.reply().await.starts_with("HTTP/1.1 401 "));
+    assert_eq!(
+        inactive.end().await,
+        [crate::JackServerEvent::AuthenticationRefused(
+            crate::JackAuthenticationRefusal::UnknownKey
+        )]
+    );
+    assert_eq!(server.rejected_verification_checks(), 2);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sdk_lookup_refuses_a_key_revoked_between_head_and_body() {
+    let server = PipeServer::new(required_limits(), Dispatch::default());
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"jack.session.open","arguments":{{"suite":"enc1","public_key":"{}"}}}}}}"#,
+        mcp_jack::encoding::encode_b64url(&[7; 32]),
+    );
+
+    // The dummy key runs the same rejected verification path, but cannot produce an audit.
+    let dummy_auth = auth_line(&mcp_jack::encoding::encode_b64url(&[9; 32]), wall_seconds());
+    let mut dummy = server.connect(1, 8192);
+    dummy.send(expect_continue_head(&dummy_auth, &body)).await;
+    dummy.continue_signal().await;
+    dummy.send(&body).await;
+    assert!(dummy.reply().await.starts_with("HTTP/1.1 401 "));
+    assert_eq!(
+        dummy.end().await,
+        [crate::JackServerEvent::AuthenticationRefused(
+            crate::JackAuthenticationRefusal::UnknownKey
+        )]
+    );
+    assert_eq!(server.rejected_verification_checks(), 1);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 0);
+
+    // Sign the real session-open shape, then revoke after its head was admitted and before the
+    // body arrives. The signature verifies for audit, although the request receives 401.
+    let request = signed_request(&*server.signer, &body);
+    let (signed_head, signed_body) = request.split_once("\r\n\r\n").unwrap();
+    let head = signed_head.replacen(
+        "Content-Length:",
+        "Expect: 100-continue\r\nContent-Length:",
+        1,
+    );
+    let mut revoked = server.connect(2, 8192);
+    revoked.send(format!("{head}\r\n\r\n")).await;
+    revoked.continue_signal().await;
+    server.set_active(false);
+    revoked.send(signed_body).await;
+    assert!(revoked.reply().await.starts_with("HTTP/1.1 401 "));
+    assert_eq!(
+        revoked.end().await,
+        [crate::JackServerEvent::AuthenticationRefused(
+            crate::JackAuthenticationRefusal::UnknownKey
+        )]
+    );
+    assert_eq!(server.rejected_verification_checks(), 2);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 1);
 }
 
 /// Admissions and purges race; no slot of the key or of the total may be lost or counted twice.

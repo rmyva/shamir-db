@@ -8,10 +8,12 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::filter;
 use shamir_query_builder::write::{doc, update, Update};
+use shamir_query_builder::Query;
 use shamir_query_types::batch::{BatchOp, BatchRequest, QueryEntry};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::decode_db_response;
 use shamir_query_types::wire::DbRequest;
 use shamir_query_types::write::{DVal, UpdateOp};
 use shamir_query_types::TableRef;
@@ -207,5 +209,150 @@ fn read_values_are_exact() {
         // The words of `Debug` tell `-0` from 0 and a float from an integer.
         let given = format!("{:?}", given.get("body").unwrap());
         assert_eq!(given, format!("{expected:?}"), "{text}");
+    }
+}
+
+/// The named request from the Rust builder parses and encodes as the same
+/// request made by the connected Rust builder, across reads and updates.
+#[test]
+fn randomized_builder_requests_return_as_the_same_request() {
+    let offline = OfflineNames::new();
+    let numbers = &mut Numbers(2802);
+
+    for round in 0..200 {
+        let text_and_bytes = if round % 2 == 0 {
+            let body = by_name(&value(numbers, 4));
+            let mut named_batch = offline.batch();
+            named_batch.id(1);
+            let change = update("users")
+                .scoped(offline.repo("main"))
+                .set(doc().set_literal("body", body.clone()));
+            named_batch.try_update("a", change).unwrap();
+            let request = OfflineRequest::execute("app", named_batch).unwrap();
+            let text = to_named_request(request, Confirm::No).unwrap();
+
+            let mut numeric_batch = Batch::new();
+            numeric_batch.id(1);
+            let change = update("users")
+                .scoped(Rc::new(Declared))
+                .set(doc().set_literal("body", body));
+            numeric_batch.try_update("a", change).unwrap();
+            let bytes = wire_encode(&execute(numeric_batch.try_build().unwrap())).unwrap();
+            (text, bytes)
+        } else {
+            let age = numbers.below(120) as i64;
+            let mut named_batch = offline.batch();
+            named_batch.id(1);
+            let condition = filter::eq(&offline.repo("main"), "age", age).unwrap();
+            let query = Query::from("users")
+                .with_scope(offline.repo("main"))
+                .where_(condition);
+            named_batch.try_query("a", query).unwrap();
+            let request = OfflineRequest::execute("app", named_batch).unwrap();
+            let text = to_named_request(request, Confirm::No).unwrap();
+
+            let mut numeric_batch = Batch::new();
+            numeric_batch.id(1);
+            let condition = filter::eq(&Declared, "age", age).unwrap();
+            let query = Query::from("users")
+                .with_scope(Rc::new(Declared))
+                .where_(condition);
+            numeric_batch.try_query("a", query).unwrap();
+            let bytes = wire_encode(&execute(numeric_batch.try_build().unwrap())).unwrap();
+            (text, bytes)
+        };
+        assert_becomes(&text_and_bytes.0, &text_and_bytes.1);
+    }
+}
+
+/// Valid server replies render to the named form without losing supported data.
+#[test]
+fn valid_server_replies_return_as_equal_named_values() {
+    let read = request_of(r#"{"a": {"from": "users"}}"#);
+    let numbers = &mut Numbers(2803);
+    for _ in 0..ROUNDS {
+        let count = 1 + numbers.below(3);
+        let mut expected = Vec::with_capacity(count);
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            let stored = value(numbers, 4);
+            expected.push(by_name(&stored));
+            rows.push(QueryRecord::Full(
+                DVal::Map([(MAIN_NAMES.field("body"), stored)].into_iter().collect()),
+                None,
+            ));
+        }
+        let reply_bytes = batch_with(QueryResult::records_only(rows));
+        decode_db_response(&reply_bytes).expect("the server reply decoder accepts this reply");
+        let text = rendered(&read, &reply_bytes).unwrap();
+        let reply = NamedReply::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        let expected_records = expected
+            .iter()
+            .cloned()
+            .map(|body| QueryValue::Map([("body".to_owned(), body)].into_iter().collect()))
+            .collect();
+        let expected_response = QueryValue::Map(
+            [
+                ("id".to_owned(), QueryValue::Int(1)),
+                (
+                    "results".to_owned(),
+                    QueryValue::Map(
+                        [(
+                            "a".to_owned(),
+                            QueryValue::Map(
+                                [("records".to_owned(), QueryValue::List(expected_records))]
+                                    .into_iter()
+                                    .collect(),
+                            ),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                ),
+                (
+                    "execution_plan".to_owned(),
+                    QueryValue::List(vec![QueryValue::List(vec![QueryValue::from("a")])]),
+                ),
+                ("execution_time_us".to_owned(), QueryValue::Int(5)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let expected_reply = QueryValue::Map(
+            [
+                ("kind".to_owned(), QueryValue::from("batch")),
+                ("response".to_owned(), expected_response),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(reply.test_value(), &expected_reply, "{text}");
+        assert_eq!(reply.kind(), "batch", "{text}");
+        let response = reply.get("response").unwrap();
+        assert_eq!(
+            response.get("id").and_then(QueryValue::as_u64),
+            Some(1),
+            "{text}"
+        );
+        assert_eq!(
+            response
+                .get("execution_time_us")
+                .and_then(QueryValue::as_u64),
+            Some(5),
+            "{text}"
+        );
+        assert_eq!(
+            response.get("execution_plan"),
+            Some(&QueryValue::List(vec![QueryValue::List(vec![
+                QueryValue::from("a")
+            ])])),
+            "{text}"
+        );
+        let records = reply.result("a").unwrap().records();
+        assert_eq!(records.len(), expected.len(), "{text}");
+        for (record, expected) in records.iter().zip(&expected) {
+            let given = format!("{:?}", record.get("body").unwrap());
+            assert_eq!(given, format!("{expected:?}"), "{text}");
+        }
     }
 }
