@@ -242,6 +242,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- An insert whose record had very many fields kept a server thread busy for a long time
+  before any right was checked: each field was compared with every field before it.
+  A record with more than 32 fields now looks up its repeated field ids in a hash set,
+  so the check grows with the number of fields (#2889).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
