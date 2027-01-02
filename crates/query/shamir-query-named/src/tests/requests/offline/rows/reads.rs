@@ -629,7 +629,24 @@ pub(super) fn unknown_names(app: &App) -> Rows {
             .try_query("reader", app.users().where_(deeper))
             .unwrap();
     });
+    let cities = app.with(|batch| {
+        let home = ["home", "city"];
+        let work = ["work", "city"];
+        let items = [
+            select::named("home_city", select::field(main, home).unwrap()),
+            select::named("work_city", select::field(main, work).unwrap()),
+            select::unnamed(select::count_all(2)),
+        ];
+        let query = app.users().select(items).group_by(home).group_by(work);
+        let grouped = batch.try_query("grouped", query).unwrap();
+        for (name, slot) in [("home", 0), ("work", 1)] {
+            let column = grouped.column(main, [NavStepInput::Output(slot)]).unwrap();
+            let city = filter::eq(main, "city", column).unwrap();
+            batch.try_query(name, app.users().where_(city)).unwrap();
+        }
+    });
     vec![
+        ("read grouped city keys under distinct aliases", cities),
         ("read unknown names", app.read(of_never())),
         ("read unknown names in two repositories", two),
         (

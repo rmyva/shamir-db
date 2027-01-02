@@ -122,6 +122,7 @@ describe('named vectors', () => {
     expect(namesOf('insert')).toEqual({ main: { read: [], write: ['age', 'name'] } });
     expect(namesOf('read eq')).toEqual({ main: { read: ['age'], write: [] } });
     expect(namesOf('subscribe beside a read')).toEqual({ main: { read: ['email'], write: ['age'] } });
+    expect(namesOf('batch with branches')).toEqual({ main: { read: ['age'], write: ['body'] } });
     expect(namesOf('read history')).toEqual({ main: { read: ['_ts', '_version'], write: [] } });
     expect(namesOf('get_record')).toEqual({ second: { read: [], write: [] } });
     expect(namesOf('ping')).toEqual({});

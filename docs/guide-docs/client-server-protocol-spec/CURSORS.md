@@ -194,6 +194,12 @@ The SDK exposes cursor creation through its named API; on the wire it uses only 
 | `query`         | `ReadQuery` | yes      | —                              | The read query to page through — the SAME shape a batch `Read` op uses.   |
 | `page_size`     | `u32`       | yes      | —                              | Records per page for this call, and the default for subsequent `FetchNext` calls that don't override it. |
 
+**The query has no page of its own.** A cursor gives all rows of its query, page by
+page. A query with a `limit`, `offset`, `page` or `after` is refused with
+`validation`, in the numeric and in the named form alike; the clients refuse it
+before anything is sent. `page_size` sets the size of a page. To stop earlier,
+close the cursor (§4).
+
 On success the server replies with the first page as `CursorPage` (§4). Rejections
 (query-language version mismatch, unknown db, permission, per-session cursor cap —
 enforced via `security.cursors.max_cursors_per_session`, default 16) surface through
@@ -242,7 +248,7 @@ The response variants described here are encoded on the numeric-only database wi
 | Field       | Type          | Description                                                                 |
 |-------------|---------------|-------------------------------------------------------------------------------|
 | `cursor_id` | `u64`         | The cursor this page belongs to.                                             |
-| `page`      | `QueryResult` | This page's records/stats — the SAME shape a regular read result uses (`read/query_result.rs`); no duplicated `records`/`stats` schema. |
+| `page`      | `QueryResult` | This page's records/stats — the SAME shape a regular read result uses (`read/query_result.rs`); no duplicated `records`/`stats` schema. Its `pagination` describes this page: the requested `page_size`, `has_next` equal to `has_more`, and `has_prev` false on the first page only. With `count_total`, `total_count` is the count of the entire matching query on every page, not just rows remaining after that page. |
 | `has_more`  | `bool`        | `true` if a further `FetchNext` will return at least one more record; `false` when this was the last page (the server has already released the cursor). |
 
 ### 5.2. `CursorClosed`
@@ -260,6 +266,7 @@ The response variants described here are encoded on the numeric-only database wi
 | Code                        | Condition                                                                                          |
 |------------------------------|------------------------------------------------------------------------------------------------------|
 | `dictionary_mismatch`       | The scope incarnation of `CreateCursor` is not the live repository dictionary, or the repository was replaced while the cursor was open (the next `FetchNext` closes it). See the fence in [WIRE_BODY_CODEC.md](WIRE_BODY_CODEC.md#repository-dictionary-fence-normative). |
+| `validation`                | `CreateCursor` rejected because the query has a `limit`, `offset`, `page` or `after` (§2) or `explain`, or is too large to be kept. |
 | `cursor_not_found`          | `FetchNext` against a cursor id the server never issued (`CancelCursor` is idempotent instead — see §4). |
 | `cursor_expired`            | `FetchNext` against a cursor the server evicted after an idle-timeout. Wire-distinguishable from `cursor_not_found` via a short-lived server-side tombstone. |
 | `cursor_limit_exceeded`     | `CreateCursor` rejected because the session already has `security.cursors.max_cursors_per_session` cursors open. |

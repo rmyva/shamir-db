@@ -13,7 +13,7 @@ use shamir_query_types::wire::preflight::decode_db_request;
 use super::cases::{hex, request_of, vector_hex};
 use super::reply_vectors;
 use crate::json::{self, Json};
-use crate::{parse, NamedErrorKind, Names, RepoNames, Wanted};
+use crate::{parse, NameUse, NamedErrorKind, Names, RepoNames, Wanted};
 
 /// The corpus; a missing file fails. The reader keeps the order of the members,
 /// which numbers the operations.
@@ -92,9 +92,11 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
     match text(row, "kind") {
         Some("request") => {
             let names = names_of(dictionary_of(row, corpus));
-            let bytes = parse(named.as_bytes())
-                .and_then(|request| request.encode(&names))
+            let request = parse(named.as_bytes()).map_err(|error| format!("refused: {error}"))?;
+            let bytes = request
+                .encode(&names)
                 .map_err(|error| format!("refused: {error}"))?;
+            judge_names(row, request.wanted())?;
             let expected = text(row, "hex").ok_or("the row has no bytes")?;
             if hex(&bytes) == expected {
                 Ok(())
@@ -113,6 +115,52 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
         }
         Some("reply") => reply_vectors::judge(row, corpus),
         kind => Err(format!("a row of the kind {kind:?} is not judged")),
+    }
+}
+
+/// Compare per-repository Read/Write buckets with the TypeScript corpus. The
+/// TypeScript helper resolves which names must be registered and which may be
+/// absent; these correspond to the `NameUse` of `Wanted`.
+fn judge_names(row: &Json, wanted: &Wanted) -> Result<(), String> {
+    let expected = row
+        .get("names")
+        .and_then(Json::members)
+        .ok_or("the request row has no per-repository names")?;
+    let mut actual = Vec::new();
+    for (repo, fields) in &wanted.repos {
+        let mut read = Vec::new();
+        let mut write = Vec::new();
+        for (name, usage) in fields {
+            match usage {
+                NameUse::Read => read.push(name.as_str()),
+                NameUse::Write => write.push(name.as_str()),
+            }
+        }
+        read.sort_unstable();
+        write.sort_unstable();
+        actual.push((repo.as_str(), read, write));
+    }
+    let mut written = Vec::new();
+    for (repo, lists) in expected.iter() {
+        let names = |member: &str| {
+            let mut names = lists
+                .get(member)
+                .and_then(Json::as_array)
+                .and_then(|items| items.iter().map(Json::as_str).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| format!("names.{repo}.{member} must be an array of strings"))?;
+            names.sort_unstable();
+            Ok::<_, String>(names)
+        };
+        written.push((repo, names("read")?, names("write")?));
+    }
+    actual.sort_unstable();
+    written.sort_unstable();
+    if actual == written {
+        Ok(())
+    } else {
+        Err(format!(
+            "names differ: TypeScript {written:?}, Rust Wanted {actual:?}"
+        ))
     }
 }
 
@@ -251,7 +299,7 @@ fn the_runner_judges_a_row() {
     // The shared vector `insertop-records-idmsgpack` is this very operation.
     assert!(hex(&bytes).contains(vector_hex("insertop-records-idmsgpack")));
 
-    let corpus = |kind: &str, bytes: &str, place: &str| {
+    let corpus = |kind: &str, bytes: &str, place: &str, names: &str| {
         let text = format!(
             r#"{{
                 "dictionaries": {{
@@ -268,17 +316,37 @@ fn the_runner_judges_a_row() {
                         "kind": "{kind}",
                         "named": {request},
                         "hex": "{bytes}",
-                        "place": "{place}"
+                        "place": "{place}",
+                        "names": {names}
                     }}
                 ]
             }}"#
         );
         judge_all(&json::parse(text.as_bytes()).unwrap())
     };
-    assert_eq!(corpus("request", &hex(&bytes), ""), Ok(()));
-    assert!(corpus("request", "00", "").is_err());
-    assert!(corpus("refused", "", "$.batch").is_err());
-    assert!(corpus("requests", &hex(&bytes), "").is_err());
+    let valid = r#"{"main":{"read":[],"write":["n"]}}"#;
+    let encoded = hex(&bytes);
+    assert_eq!(corpus("request", &encoded, "", valid), Ok(()));
+    let wrong_hex = corpus("request", "00", "", valid);
+    assert!(wrong_hex.unwrap_err().contains("is not"));
+    for wrong in [
+        r#"{"other":{"read":[],"write":["n"]}}"#,
+        r#"{"main":{"read":["n"],"write":[]}}"#,
+        r#"{"main":{"read":[],"write":["n"]},"other":{"read":[],"write":[]}}"#,
+    ] {
+        let error = corpus("request", &encoded, "", wrong).unwrap_err();
+        assert!(error.contains("names differ"), "{error}");
+    }
+    for malformed in [
+        r#"{"main":{"write":["n"]}}"#,
+        r#"{"main":{"read":null,"write":["n"]}}"#,
+        r#"{"main":{"read":[],"write":["n",7]}}"#,
+    ] {
+        let error = corpus("request", &encoded, "", malformed).unwrap_err();
+        assert!(error.contains("array of strings"), "{error}");
+    }
+    assert!(corpus("refused", "", "$.batch", "{}").is_err());
+    assert!(corpus("requests", &encoded, "", valid).is_err());
     for vectors in ["[]", r#"[{"name": "row", "kind": "reply", "named": {}}]"#] {
         let text = format!(r#"{{"dictionaries": {{}}, "vectors": {vectors}}}"#);
         let nothing = json::parse(text.as_bytes()).unwrap();

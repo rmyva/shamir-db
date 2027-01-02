@@ -216,7 +216,7 @@ export type NamedReply =
   | ({ kind: 'server_metrics' } & ServerMetricsReply)
   | { kind: 'user_created'; name: string; user_id: Uint8Array }
   | { kind: 'superuser_set' | 'replicator_set'; user: string; on: boolean }
-  | { kind: 'sessions_ended'; count: number }
+  | { kind: 'sessions_ended'; count: number; user: string | null }
   | ({ kind: 'auth_keys_listed' } & AuthKeysListed)
   | ({ kind: 'auth_key_enrollment_challenge' } & AuthKeyEnrollmentChallenge)
   | ({ kind: 'auth_key_added' } & AuthKeyAdded)

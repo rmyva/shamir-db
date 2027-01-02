@@ -125,7 +125,7 @@ not a durable replication channel. The following is the contract both sides MUST
    do so explicitly, for example via a one-shot `ChangesSince` query or via
    application-level checkpoints. The `from_version` field on `SubscribeOp` is
    intended for *initial* state alignment (e.g. "I have a checkpoint at v100, give
-   me events after that"), not for transparent reconnect-resumption.
+   me events from v101 on"), not for transparent reconnect-resumption.
 
 4. **For durable change-data-capture, use replication, not subscriptions.** Subscriptions
    are push notifications for reactivity (UI updates, notifications, live queries).
@@ -204,7 +204,7 @@ Operation: `BatchOp::Subscribe`; the batch op is the numeric variant map `{68: S
 | `subscribe` (`0`)   | array of `SubscriptionSource` | yes    | —           | One or more sources to watch. All MUST resolve to the same repository (§7).                       |
 | `deliver` (`1`)     | `DeliverMode`               | no       | `0` (records) | How events are projected before being pushed (§5).                                              |
 | `initial` (`2`)     | `bool`                      | no       | `false`     | If `true`, server emits a snapshot of current matching records, followed by a single `ready`.     |
-| `from_version` (`3`) | `u64`                      | no       | absent      | Resume cursor. Server replays journal events strictly after `from_version`. See §13.              |
+| `from_version` (`3`) | `u64`                      | no       | absent      | Resume cursor. The server replays journal events from this version on; the version itself is included. To go on after version `v`, send `v + 1`. See §13. |
 | `incarnations` (`4`) | `bool`                     | no       | `false`     | Name the table incarnation on every record and key change (§1). Written only when `true`; a server that does not know the member refuses the request. |
 
 `initial: true` and `from_version` are not mutually exclusive: journal backfill (if any)

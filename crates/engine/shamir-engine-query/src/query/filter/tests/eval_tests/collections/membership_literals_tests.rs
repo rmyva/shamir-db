@@ -3,13 +3,16 @@
 
 use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
+use crate::query::filter::filter_node::FilterNode;
 use crate::query::filter::{Filter, FilterValue};
 use crate::query::read::{QueryRecord, QueryResult};
 use num_bigint::BigInt;
-use shamir_query_types::read::{NavStep, OpSlot};
+use rust_decimal::Decimal;
+use shamir_query_types::read::{NavStep, OpSlot, OutputSlot};
 use shamir_types::core::interner::Interner;
 use shamir_types::mpack;
-use shamir_types::types::common::{new_map, TMap};
+use shamir_types::record_view::{scalar_ref_numeric_eq, ScalarRef};
+use shamir_types::types::common::{new_map, new_set, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use shamir_query_types::read::FieldTarget;
@@ -679,5 +682,285 @@ fn test_contains_all_fast_slow_parity() {
             "unexpected result for tags={:?}: got {} want {}",
             tags, fast, expected
         );
+    }
+}
+
+#[test]
+fn typed_column_membership_matches_scalar_numeric_oracle() {
+    let interner = Interner::new();
+    let typed_values = [
+        QueryValue::Dec(Decimal::new(150, 2)),
+        QueryValue::Dec(Decimal::from(1)),
+        QueryValue::Big(BigInt::from(1)),
+        QueryValue::Big(BigInt::from(0)),
+        QueryValue::Dec(Decimal::from(10)),
+        QueryValue::Big(BigInt::from(10)),
+        QueryValue::Int(1),
+    ];
+    for typed in [&typed_values[..1], &typed_values[..]] {
+        let rows = typed
+            .iter()
+            .map(|value| {
+                QueryRecord::Direct(QueryValue::Map({
+                    let mut map = new_map();
+                    map.insert("value".into(), value.clone());
+                    map
+                }))
+            })
+            .collect::<Vec<_>>();
+        let mut refs: TMap<OpSlot, QueryResult> = new_map();
+        refs.insert(OpSlot(0), QueryResult::records_only(rows));
+        let ctx = FilterContext::new(&interner, &refs);
+        let ref_value = |step| {
+            FilterValue::query_ref_with_path(
+                OpSlot(0),
+                vec![step, NavStep::Field(fid(&interner, "value"))],
+            )
+        };
+        let texts = [
+            "1.50",
+            "01",
+            "+1",
+            "-0",
+            "1_0",
+            "1.00000000000000000000000000001",
+            "nonnumeric",
+        ];
+        for (index, value) in (0_u64..).zip(typed.iter()) {
+            for text in texts {
+                let expected = scalar_ref_numeric_eq(ScalarRef::Str(text), value);
+                let mut map = new_map();
+                map.insert(
+                    interner.touch_ind("n").unwrap().into_key(),
+                    InnerValue::Str(text.into()),
+                );
+                let record = InnerValue::Map(map);
+                let in_filter = Filter::In {
+                    field: FieldTarget::Source(id_path(&interner, &["n"])),
+                    values: vec![ref_value(NavStep::Index(index))],
+                };
+                let not_in_filter = Filter::NotIn {
+                    field: FieldTarget::Source(id_path(&interner, &["n"])),
+                    values: vec![ref_value(NavStep::Index(index))],
+                };
+                assert_eq!(
+                    compile_filter(&in_filter, &interner).matches(&record, &ctx),
+                    expected,
+                    "index {index}: {text}"
+                );
+                assert_eq!(
+                    compile_filter(&not_in_filter, &interner).matches(&record, &ctx),
+                    !expected,
+                    "not index {index}: {text}"
+                );
+            }
+        }
+        let all = ref_value(NavStep::All);
+        let first = ref_value(NavStep::Index(0));
+        for text in texts {
+            let expected = typed
+                .iter()
+                .any(|value| scalar_ref_numeric_eq(ScalarRef::Str(text), value));
+            let mut map = new_map();
+            map.insert(
+                interner.touch_ind("n").unwrap().into_key(),
+                InnerValue::Str(text.into()),
+            );
+            let record = InnerValue::Map(map);
+            let in_filter = Filter::In {
+                field: FieldTarget::Source(id_path(&interner, &["n"])),
+                values: vec![all.clone()],
+            };
+            let not_in_filter = Filter::NotIn {
+                field: FieldTarget::Source(id_path(&interner, &["n"])),
+                values: vec![all.clone()],
+            };
+            let all_matches = compile_filter(&in_filter, &interner).matches(&record, &ctx);
+            let not_all_matches = compile_filter(&not_in_filter, &interner).matches(&record, &ctx);
+            assert_eq!(all_matches, expected, "All: {text}");
+            assert_eq!(not_all_matches, !expected, "Not All: {text}");
+
+            if typed.len() == 1 {
+                let index_filter = Filter::In {
+                    field: FieldTarget::Source(id_path(&interner, &["n"])),
+                    values: vec![first.clone()],
+                };
+                let not_index_filter = Filter::NotIn {
+                    field: FieldTarget::Source(id_path(&interner, &["n"])),
+                    values: vec![first.clone()],
+                };
+                assert_eq!(
+                    all_matches,
+                    compile_filter(&index_filter, &interner).matches(&record, &ctx),
+                    "single-row All vs Index(0): {text}"
+                );
+                assert_eq!(
+                    not_all_matches,
+                    compile_filter(&not_index_filter, &interner).matches(&record, &ctx),
+                    "single-row Not All vs Not Index(0): {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn output_column_index_all_matches_typed_decimal_text_both_directions() {
+    let interner = Interner::new();
+    let record = InnerValue::Map(new_map());
+    let texts = ["10", "010", "+10", "1_0", "nonnumeric"];
+
+    for typed in [
+        QueryValue::Dec(Decimal::from(10)),
+        QueryValue::Big(BigInt::from(10)),
+    ] {
+        for text in texts {
+            let expected = scalar_ref_numeric_eq(ScalarRef::Str(text), &typed);
+            for (output_value, referenced_value) in [
+                (QueryValue::Str(text.into()), typed.clone()),
+                (typed.clone(), QueryValue::Str(text.into())),
+            ] {
+                let rows = vec![QueryRecord::Direct(QueryValue::Map({
+                    let mut map = new_map();
+                    map.insert("value".into(), referenced_value);
+                    map
+                }))];
+                let mut refs: TMap<OpSlot, QueryResult> = new_map();
+                refs.insert(OpSlot(0), QueryResult::records_only(rows));
+                let mut slots: TMap<u64, QueryValue> = new_map();
+                slots.insert(0, output_value);
+                let ctx = FilterContext::new(&interner, &refs).with_slot_values(&slots);
+
+                for negate in [false, true] {
+                    let mut step_matches = [false; 2];
+                    for (step_index, step) in
+                        [NavStep::Index(0), NavStep::All].into_iter().enumerate()
+                    {
+                        let filter = if negate {
+                            Filter::NotIn {
+                                field: FieldTarget::Output(OutputSlot(0)),
+                                values: vec![FilterValue::query_ref_with_path(
+                                    OpSlot(0),
+                                    vec![step, NavStep::Field(fid(&interner, "value"))],
+                                )],
+                            }
+                        } else {
+                            Filter::In {
+                                field: FieldTarget::Output(OutputSlot(0)),
+                                values: vec![FilterValue::query_ref_with_path(
+                                    OpSlot(0),
+                                    vec![step, NavStep::Field(fid(&interner, "value"))],
+                                )],
+                            }
+                        };
+                        let matched = compile_filter(&filter, &interner).matches(&record, &ctx);
+                        step_matches[step_index] = matched;
+                        assert_eq!(
+                            matched,
+                            expected != negate,
+                            "typed={typed:?}, text={text:?}, step={step:?}, negate={negate}"
+                        );
+                    }
+                    assert_eq!(
+                        step_matches[0], step_matches[1],
+                        "Index(0) vs All: typed={typed:?}, text={text:?}, negate={negate}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_fast_membership_nodes_match_typed_decimal_and_big_text_oracle() {
+    let interner = Interner::new();
+    let key = interner.touch_ind("n").unwrap().into_key();
+    let refs = empty_refs();
+    let ctx = FilterContext::new(&interner, &refs);
+    let typed = [
+        QueryValue::Dec(Decimal::new(150, 2)),
+        QueryValue::Dec(Decimal::from(1)),
+        QueryValue::Big(BigInt::from(1)),
+        QueryValue::Big(BigInt::from(0)),
+        QueryValue::Dec(Decimal::from(10)),
+        QueryValue::Big(BigInt::from(10)),
+        QueryValue::Int(1),
+    ];
+    for value in &typed {
+        let (has_dec, has_big) = match value {
+            QueryValue::Dec(_) => (true, false),
+            QueryValue::Big(_) => (false, true),
+            _ => (false, false),
+        };
+        let mut required = new_set();
+        required.insert(value.clone());
+        let in_node = FilterNode::InSet {
+            field_path: [key.clone()].into_iter().collect(),
+            values: required.clone(),
+            negate: false,
+            has_dec,
+            has_big,
+        };
+        let any_node = FilterNode::ContainsAnySet {
+            field_path: [key.clone()].into_iter().collect(),
+            values: required.clone(),
+            has_dec,
+            has_big,
+        };
+        let all_node = FilterNode::ContainsAllSet {
+            field_path: [key.clone()].into_iter().collect(),
+            dec_big_positions: crate::query::filter::filter_node::dec_big_positions(&required),
+            values: required,
+        };
+        for text in [
+            "1.50",
+            "01",
+            "+1",
+            "-0",
+            "1_0",
+            "1.00000000000000000000000000001",
+            "nonnumeric",
+        ] {
+            let expected = scalar_ref_numeric_eq(ScalarRef::Str(text), value);
+            let mut scalar_map = new_map();
+            scalar_map.insert(key.clone(), InnerValue::Str(text.into()));
+            let scalar = InnerValue::Map(scalar_map);
+            let mut list_map = new_map();
+            list_map.insert(
+                key.clone(),
+                InnerValue::List(vec![InnerValue::Str(text.into())]),
+            );
+            let list = InnerValue::Map(list_map);
+            let mut set_map = new_map();
+            let mut items = new_set();
+            items.insert(InnerValue::Str(text.into()));
+            set_map.insert(key.clone(), InnerValue::Set(items));
+            let set = InnerValue::Map(set_map);
+            assert_eq!(
+                in_node.matches(&scalar, &ctx),
+                expected,
+                "InSet {value:?}: {text}"
+            );
+            assert_eq!(
+                any_node.matches(&list, &ctx),
+                expected,
+                "ContainsAnySet {value:?}: {text}"
+            );
+            assert_eq!(
+                any_node.matches(&set, &ctx),
+                expected,
+                "ContainsAnySet (set) {value:?}: {text}"
+            );
+            assert_eq!(
+                all_node.matches(&list, &ctx),
+                expected,
+                "ContainsAllSet {value:?}: {text}"
+            );
+            assert_eq!(
+                all_node.matches(&set, &ctx),
+                expected,
+                "ContainsAllSet (set) {value:?}: {text}"
+            );
+        }
     }
 }

@@ -72,19 +72,33 @@ export function shapeReadQuery(query: Rec): ShapedRead {
   const groupPaths = new Map<number, string[]>();
   let outputSlots: number[] | undefined;
   if (group && Array.isArray(group['fields'])) {
-    let next = items.length;
-    outputSlots = (group['fields'] as unknown[]).map((field) => {
-      const path = asPath(field);
-      const reused = path === undefined ? -1 : items.findIndex((item) => {
+    const selectedSlots = new Map<string, number>();
+    const pathKey = (path: readonly string[]): string => JSON.stringify(path);
+    if (!all) {
+      items.forEach((item, slot) => {
         const source = item['type'] === 'field' ? asPath(item['path']) : undefined;
-        return source !== undefined && samePath(source, path);
+        if (source === undefined) return;
+        const key = pathKey(source);
+        if (!selectedSlots.has(key)) selectedSlots.set(key, slot);
       });
-      if (reused >= 0) return reused;
+    }
+    let next = items.length;
+    outputSlots = (group['fields'] as unknown[]).map((field, index) => {
+      const path = asPath(field);
+      const reused = path === undefined ? undefined : selectedSlots.get(pathKey(path));
+      if (reused !== undefined) return reused;
       const slot = next++;
       if (path !== undefined) {
         groupPaths.set(slot, path);
         const label = path.at(-1) as string;
-        if (!slotOf.has(label)) slotOf.set(label, slot);
+        if (slotOf.has(label)) {
+          throw new WireStrictError(
+            'invalid-shape',
+            `group_by.fields[${index}]: another column has the label of this key, ${JSON.stringify(label)}: `
+              + 'select the key as a field, with an alias where another column has its name',
+          );
+        }
+        slotOf.set(label, slot);
         labels.set(slot, label);
       }
       return slot;

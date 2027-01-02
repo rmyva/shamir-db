@@ -55,6 +55,12 @@ pub(in crate::shell) enum Guard {
     Change { yes: bool },
     /// Destroys data: says what is lost, then asks.
     Destroy { yes: bool, loss: String },
+    /// User drops are confirmed by the dispatcher's stored-name flow.
+    UserDrop {
+        yes: bool,
+        requested: String,
+        if_exists: bool,
+    },
 }
 
 pub(in crate::shell) struct Plan {
@@ -115,6 +121,30 @@ pub(in crate::shell) enum Work {
 }
 
 impl Work {
+    /// The user spelling carried by an admin operation (only user drops).
+    pub(in crate::shell) fn drop_user_name(&self) -> Option<&str> {
+        let Self::Op { op, .. } = self else {
+            return None;
+        };
+        match op.as_ref() {
+            BatchOp::DropUser(drop) => Some(&drop.drop_user),
+            _ => None,
+        }
+    }
+
+    /// Replace the target of a confirmed user drop with the exact spelling
+    /// that was displayed to the operator. Scripted drops do not call this.
+    pub(in crate::shell) fn set_drop_user_name(&mut self, name: String) -> bool {
+        let Self::Op { op, .. } = self else {
+            return false;
+        };
+        let BatchOp::DropUser(drop) = op.as_mut() else {
+            return false;
+        };
+        drop.drop_user = name;
+        true
+    }
+
     /// The command reads a new account password after the login.
     pub(in crate::shell) fn wants_new_password(&self) -> bool {
         matches!(self, Self::Account(account) if account.wants_password())

@@ -8,7 +8,7 @@ use shamir_query_types::admin::ReplDirection;
 use tracing::{debug, error, info, warn};
 
 use super::handle::SubHandle;
-use super::machine::SubscriptionSupervisor;
+use super::machine::{SubscriptionSupervisor, DEFERRED_NOTE};
 use super::Subscription;
 use crate::replication::error::ReplError;
 use crate::replication::follower_loop::{
@@ -25,10 +25,10 @@ impl SubscriptionSupervisor {
     /// requiring the resolved profile's `pull` streams to cover every bound
     /// destination (keeps the admission/hello machinery honest).
     ///
-    /// Returns `Ok(true)` when the loops were started and `Ok(false)` when
-    /// the caller's snapshot turned out stale: nothing is marked and nothing
-    /// is spawned. The reconcile pass that observes the new row owns any
-    /// restart.
+    /// Returns `Ok(true)` when the loops were started. `Ok(false)` carries a
+    /// safe, generation-fenced reason when a current subscription is deferred
+    /// (valid lease or failed barrier), or no reason for a stale snapshot.
+    /// No deferred start claims that a retry has already occurred.
     pub(crate) async fn start_subscription(&self, sub: &Subscription) -> Result<bool, ReplError> {
         // Re-read under the control lock; a stale snapshot must not start or
         // mark anything. The new reconcile pass owns any restart.
@@ -67,6 +67,9 @@ impl SubscriptionSupervisor {
                     subscription = %sub.name,
                     "a valid lease for this subscription already exists; start deferred"
                 );
+                drop(_control);
+                let note = format!("{DEFERRED_NOTE}valid subscription lease exists");
+                self.note_start(sub, &note).await;
                 return Ok(false);
             };
             // Every start failure/cancellation invalidates the acquired lease.
@@ -85,6 +88,9 @@ impl SubscriptionSupervisor {
                     error = %e,
                     "supervisor: start barrier flush failed; start deferred (reconcile retries)"
                 );
+                drop(_control);
+                let note = format!("{DEFERRED_NOTE}catalogue flush failed: {e}");
+                self.note_start(sub, &note).await;
                 // The unused lease must not linger valid (round-5 A2), or
                 // the retry is refused forever by W1's valid-lease
                 // semantics — the guard's Drop (on this return) cleans it.

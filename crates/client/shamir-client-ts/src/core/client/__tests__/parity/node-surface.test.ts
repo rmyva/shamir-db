@@ -65,6 +65,7 @@ const SURFACES: [string, string, Record<string, Difference>][] = [
     decodeData: { why: 'push.data is already decoded' },
     nameData: { why: 'push.data already has field names' },
     onOverflow: { why: 'the next push says how many are gone, in `missed`' },
+    maxQueuedEvents: { why: 'native Subscription has a fixed 256-push queue; dropped pushes are reported as missed on the next push via sequence gaps' },
   }],
 ];
 

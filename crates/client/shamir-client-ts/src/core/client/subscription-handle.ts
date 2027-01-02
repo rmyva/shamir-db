@@ -5,14 +5,9 @@
  * Wraps a registration in the SubscriptionRouter and exposes events as an
  * AsyncIterableIterator.
  *
- * Bounds and terminal semantics (report 451 §3): the live queue keeps a
- * cap of 256 events — drop NEW, observable via `dropped` / the
- * `onOverflow` hook. A terminal (`closed`) event must not erase already
- * queued events: the stream is marked done, the queued items drain in
- * FIFO order, waiting `next()` callers are resolved from the queue
- * before the done result, and the router route is removed exactly once.
- * Detach from the router (`clear()` or replacement) marks the stream
- * done and wakes every waiter — no hanging iteration.
+ * The stream defaults to a 256-event queue; callers may request another
+ * bounded queue. A server `closed` marker ends with a subscription error after
+ * prior events drain; local stops remain quiet.
  *
  * PLATFORM-AGNOSTIC.
  */
@@ -27,6 +22,7 @@ import {
 } from '../support/wire-dict/adapters/impl/c4k/subscription/data.js';
 import { Batch } from '../builders/write/batch.js';
 import { unsubscribeOp } from '../builders/stream/subscribe.js';
+import { SubscriptionEndedError, SubscriptionOverflowError } from '../support/errors.js';
 
 /** Queued resolve callback for the next() promise. */
 interface Waiter {
@@ -34,7 +30,7 @@ interface Waiter {
   reject: (error: Error) => void;
 }
 
-/** Live queue cap (drop NEW, observable). */
+/** Live queue cap, unless a caller chooses another finite bound. */
 const LIVE_QUEUE_CAP = 256;
 
 /**
@@ -49,21 +45,20 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   /** The loss that ended the stream, until one `next()` has reported it. */
   private failure: Error | undefined;
   private droppedCount = 0;
-  /** The subscription has ended on the server (`closed`, clear, connection end). */
+  /** Whether the server has already ended this subscription. */
   private serverEnded = false;
   /** The one unsubscribe request in flight; concurrent calls share it. */
   private unsubscribing: Promise<void> | undefined;
   /** This handle itself unregistered its route (local stop, not a server end). */
   private localStop = false;
   private stopped = false;
+  /** Event queue bound chosen for this live stream. */
+  readonly maxQueuedEvents: number;
 
-  /**
-   * Optional overflow observer: called with (totalDropped) when the live
-   * queue cap drops an event (drop-new is observable, report 451 §3).
-   */
+  /** Optional observer notified whenever an event is refused by the bound. */
   onOverflow?: (totalDropped: number) => void;
 
-  /** Events dropped by the live queue cap so far (observability). */
+  /** Count of ordinary events refused after the queue bound is reached. */
   get dropped(): number {
     return this.droppedCount;
   }
@@ -74,9 +69,15 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     private readonly client?: ShamirClient,
     private readonly db?: string,
     private readonly namer?: (data: Uint8Array) => Promise<Record<string, unknown>>,
+    maxQueuedEvents = LIVE_QUEUE_CAP,
   ) {
+    if (!Number.isSafeInteger(maxQueuedEvents) || maxQueuedEvents < 1 || maxQueuedEvents > 65_536) {
+      throw new RangeError('maxQueuedEvents must be an integer from 1 through 65536');
+    }
+    this.maxQueuedEvents = maxQueuedEvents;
     this.router.register(subId, {
       onEvent: (ev) => this.push(ev),
+      onOverflow: () => this.overflow(),
       onDetached: (error) => this.onDetached(error),
     });
   }
@@ -98,7 +99,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     if (this.router.has(this.subId)) {
       this.finish(error);
     } else {
-      // clear() or a connection end: the server side of this route is gone.
+      // The route is detached: no server-side unsubscribe is needed.
       this.serverEnded = true;
       this.close(error);
     }
@@ -123,35 +124,42 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     return this.namer(ev.data);
   }
 
+  private overflow(): void {
+    if (this.done) return;
+    this.droppedCount += 1;
+    this.close(new SubscriptionOverflowError(this.maxQueuedEvents));
+    try {
+      this.onOverflow?.(this.droppedCount);
+    } catch {
+      // Observers cannot undo the terminal state or disrupt routing.
+    }
+  }
+
   private push(ev: SubscriptionEvent): void {
     if (this.done) return;
     if (ev.kind === 'closed') {
       this.serverEnded = true;
-      this.close();
+      this.close(this.unsubscribing === undefined
+        ? new SubscriptionEndedError({ kind: 'closed', seq: ev.seq })
+        : undefined);
+      return;
+    }
+    if (ev.kind === 'slow_consumer') {
+      this.serverEnded = true;
+      this.close(new SubscriptionEndedError({ kind: 'slow_consumer', seq: ev.seq }));
       return;
     }
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.resolve({ value: ev, done: false });
-    } else if (ev.kind === 'slow_consumer' || this.queue.length < LIVE_QUEUE_CAP) {
+    } else if (this.queue.length < this.maxQueuedEvents) {
       this.queue.push(ev);
     } else {
-      // Bounded live queue: drop NEW, observable (report 451 §3).
-      this.droppedCount += 1;
-      this.onOverflow?.(this.droppedCount);
-    }
-    if (ev.kind === 'slow_consumer') {
-      this.serverEnded = true;
-      this.close();
+      this.overflow();
     }
   }
 
-  /**
-   * Terminal close. The route is removed exactly once, the stream is
-   * marked done, but ALREADY QUEUED events are not erased: waiters are
-   * resolved from the queue in FIFO order first, then with the done
-   * result. A lost connection rejects one `next()` with `error` instead.
-   */
+  /** Terminal close drains retained data before reporting failure or done. */
   private close(error?: Error): void {
     if (this.done) return;
     this.finish(error);
@@ -194,9 +202,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
 
   next(): Promise<IteratorResult<SubscriptionEvent>> {
     const queued = this.queue.shift();
-    if (queued !== undefined) {
-      return Promise.resolve({ value: queued, done: false });
-    }
+    if (queued !== undefined) return Promise.resolve({ value: queued, done: false });
     const failure = this.takeFailure();
     if (failure !== undefined) return Promise.reject(failure);
     if (this.done) {

@@ -382,7 +382,10 @@ or `holderSigner()` was taken — only closes, and `disconnect()` always does.
 The server drops a connection that sends nothing for 10 minutes and a session
 idle for 15, so the client pings by itself after three quiet minutes;
 `setKeepalive(ms)` changes the period and `setKeepalive(null)` switches it off.
-The timer never keeps a Node process running.
+If a quiet keepalive ping receives no reply for 30 seconds, the channel closes
+with `ConnectionLostError`: pending sent writes have an unknown outcome, while
+reads have `unknownOutcome: false`. Later calls send nothing. The timer never
+keeps a Node process running.
 
 A login the server closes without a reply throws `LoginRefusedError`: logins are
 throttled (10 per second per address range), locked out after repeated
@@ -443,11 +446,19 @@ outcome**: it is never marked retryable; reconcile before repeating it.
 | `ConnectionLostError` (`connection_closed`) | the connection ended before the reply | no |
 | `ShamirTimeoutError` (`client_timeout`) | no reply within `requestTimeoutMs`, or a `connect`/`handshake` deadline | reads only |
 | `ShamirAbortError` (`name: 'AbortError'`) | the call's `AbortSignal` fired | no |
+| `SubscriptionOverflowError` | a live-subscription queue exceeded `maxQueuedEvents` | no |
+| `SubscriptionEndedError` | the server ended a subscription with `closed` or `slow_consumer` | no |
 
-Deadlines are the same in every SDK, and `0` is none: `connectTimeoutMs`
-defaults to 10 s, `handshakeTimeoutMs` (the whole login, dial included) to
-30 s, `requestTimeoutMs` to 35 s. A reconnect from `reconnectState()` keeps the
-request deadline, and `openRestSession` takes it.
+Connection and handshake deadlines are the same in every SDK: `connectTimeoutMs`
+defaults to 10 s and `handshakeTimeoutMs` (the whole login, dial included) to
+30 s. For requests without a batch-specific deadline, `requestTimeoutMs`
+defaults to 35 s; `0` disables the deadline. A reconnect from
+`reconnectState()` keeps the request deadline, and `openRestSession` takes it.
+
+Normal TypeScript batches use the effective `max_execution_time_secs` plus five
+seconds as their default client deadline; the server clamps the limit to 1–3600
+seconds. An explicit `requestTimeoutMs` overrides it. Long operations retain
+their existing no-deadline default unless `requestTimeoutMs` is set.
 
 A long operation is run by the server to completion, so a request that carries
 one has no deadline unless `requestTimeoutMs` is set, and a set one applies to
@@ -931,6 +942,14 @@ write.del('items', filter.eq('id', 'A1'))
 
 ---
 
+## Numeric comparison limits
+
+For ordering filters (`gt`, `gte`, `lt`, `lte`, `between`, and ordered
+`value_compare` or `computed` comparisons), a positive `bigint` above
+`i64::MAX` is lowered to a decimal `String`, which is not order-comparable with
+an `Int`; the client rejects that comparison before sending. Equality retains
+its exact comparison behavior.
+
 ## Batch
 
 ```ts
@@ -982,6 +1001,10 @@ Batch.create(1)
 `limits` also takes `max_total_work` and `max_offset`; an omitted field takes
 the server default. `name` is a local debug label and is not sent.
 
+`Batch.returnAll(true)` is transmitted as `true`; if `returnAll` is unset,
+the numeric wire value is `false`. Set the option explicitly when all results
+are required.
+
 ## Cursors
 
 ```ts
@@ -991,17 +1014,44 @@ for await (const row of cursor) {
 }
 ```
 
+The cursor gives all rows of the query. A query with `limit()`, `offset()`, `page()`
+or `after()` is refused before anything is sent; leave the loop to stop earlier.
+
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
 
 ## Live queries
 
+`Db.runLive(batch, { maxQueuedEvents })` sets the finite per-subscription
+queue bound from 1 through 65,536; it defaults to 256. If the queue overflows,
+iteration rejects with `SubscriptionOverflowError` after the retained events
+drain. A separate pre-registration buffer holds pushes that arrive before the
+subscription handle is registered; it is independently bounded to 256 frames per
+subscription id, 1,024 frames in aggregate, and 32 MiB of data. If that buffer
+loses pushes, iteration rejects with `SubscriptionOverflowError` after its
+retained prefix drains, even when `maxQueuedEvents` is larger. A server `closed`
+or `slow_consumer` end rejects with `SubscriptionEndedError` after earlier
+queued events drain. Local iterator `return()` remains quiet. Reactive-error
+events remain ordinary events for the application to inspect.
+
+After overflow or a server-side terminal error, reconcile application state
+from the last safe commit/version checkpoint (for example with `changesSince`
+or a deliberate `fromVersion` resubscription), not from the subscription's
+transport `seq`. Subscriptions are volatile and do not replay a missed suffix
+automatically.
+
 ```ts
-const { subs } = await db.runLive(db.batch().subscribe('open', { table: 'orders' }));
-for await (const event of subs.open) {
-  if (done(event)) break;
+const { subs } = await db.runLive(
+  db.batch().subscribe('open', { table: 'orders' }),
+  { maxQueuedEvents: 512 },
+);
+try {
+  for await (const event of subs.open) {
+    if (done(event)) break;
+  }
+} finally {
+  await subs.open.unsubscribe();
 }
-await subs.open.unsubscribe();
 ```
 
 `break`, `return()` and the function returned by `on()` only stop reading in this
@@ -1264,8 +1314,11 @@ builders are available standalone (and on `admin`) as `listAuthKeys`,
 `beginAuthKeyEnrollment`, `addAuthKey`, `revokeAuthKey`, plus
 `buildAuthKeyEnrollmentTranscript` (also the client method
 `authKeyEnrollmentTranscript`). Types: `AuthKeyView`,
-`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, `AuthKeyRevoked`;
-request/option types `ListAuthKeysOp`, `BeginAuthKeyEnrollmentOp`,
+`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, and
+`AuthKeyRevoked`; each reply has `user: string | null`, the stored account name
+when supplied (slot 1, or slot 3 for the challenge). Missing slots in older
+replies decode as `null`.
+Request/option types `ListAuthKeysOp`, `BeginAuthKeyEnrollmentOp`,
 `AddAuthKeyOp`, `RevokeAuthKeyOp`, `AuthKeyListOptions`,
 `AuthKeyEnrollmentOptions`, `AuthKeyAddOptions`, `AuthKeyRevokeOptions`;
 constants `MAX_AUTH_KEY_LABEL_BYTES`, `MAX_AUTH_KEY_KID_BYTES`,
@@ -1380,6 +1433,10 @@ The names-in, names-out `execute` without this package's session, for a host
 that owns the transport. The transport receives a numeric `BatchRequest` and
 resolves a numeric `DbResponse`; field dictionaries are learned through it on
 demand (ops 60/61).
+
+The `@shamir/client/numeric` executor resolves unknown names used only by
+reads as absent and never registers them, even when another operation in the
+same batch writes. Names used by writes can still be registered as needed.
 
 A push of `db.runLive` carries its data with field ids;
 `subs.alias.nameData(event)` gives it with field names, as the Rust and Node

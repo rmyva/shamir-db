@@ -58,6 +58,14 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+- **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
+
+### Grouped-read output labels
+- TypeScript and Node now reject duplicate grouping labels, as Rust already did. Select the keys with distinct aliases instead. (#2865)
+- mcp-jack: a read beside a write in one request no longer registers the field names it only reads, and
+  needs no right to write for them; a name nobody has written matches nothing there, as in a request that
+  only reads and as in the TypeScript client (#2865).
+
 ### mcp-jack: guide, specification and live tests
 - The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
   experimental listener on to the first request of an agent with the least rights, and tells what
@@ -102,6 +110,32 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- In the TypeScript client, a read of a missing dictionary name treats it as absent and never registers it, even when the same batch also writes.
+- In the TypeScript client, server `closed` and `slow_consumer` subscription endings now reject with `SubscriptionEndedError` after queued events drain, while local iterator stops remain quiet.
+- TypeScript live subscriptions reject with `SubscriptionOverflowError` after a bounded queue overflows.
+- The `@shamir/client` builder transmits `returnAll(true)` explicitly, while an unset option is still encoded as `false` on the numeric wire.
+- In the TypeScript client, an unanswered quiet keepalive ping closes the channel after 30 seconds and rejects pending calls; sent writes have an unknown outcome.
+- In the TypeScript client, normal batch deadlines use the effective `max_execution_time_secs` plus five seconds, with the server clamping that limit to 1–3,600 seconds; caller timeouts override the default, and long operations remain unchanged.
+- In the TypeScript client, `gt`, `gte`, `lt`, `lte`, `between`, and ordered `value_compare` and `computed` filters reject a `bigint` above `i64::MAX` because decimal-string literals cannot be ordered against `Int` values.
+
+- A cursor over a query with `limit`, `offset`, `page` or `after` is refused with
+  `validation`. The server dropped them in silence and gave all rows. The clients refuse
+  such a query before anything is sent, and `data query --page-size` of the shell refuses
+  a document with `limit` or `offset` (#2839). Rust: `cursor::try_create_cursor` and
+  `check_cursor_query` are new, and `QueryBuildError` has a new variant `PageOnCursor`.
+- `create_publication` and `create_replication_profile` no longer replace one of the same
+  name. The same content again is a success; other content is refused with `exists`. To
+  change a publication, drop it and create it again (#2842).
+- The names `superuser` and `replicator` are refused in every list of roles, in
+  `grant_role` and in `revoke_role`. Granting `replicator` and revoking either of them was
+  answered with a success and changed no right. Use `set_superuser` and `set_replicator`
+  (#2840).
+- `create_user` in a batch stores the name as `create_scram_user` and the login do: in
+  lower case and in its common Unicode form. Its reply has the stored name. Before,
+  `Alice` was stored as it was sent, and nobody could log in to it. A taken name is
+  refused with `user_exists` (before: `invalid_request`), a name no login can have with
+  `invalid_username`. The name of `--bootstrap-user` is stored in the same form. Rust:
+  `CreateUserInput` of `shamir-connect` has no `roles` any more; they were dropped (#2854).
 - Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
   that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an
   exhaustive `match` must follow. The numeric codec refuses the field ids from 2^63 + 2^40
@@ -202,11 +236,34 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
+  repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
+  `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
+  nothing behind and can be sent again; before, the next open carried it out (#2846).
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
+- `create_scram_user` and `create_user` store a user together with its roles, in one write.
+  With the role `replicator`, or after a failed second write, a user without roles stayed
+  behind an answer that said the request had failed (#2840).
+- A user operation whose write fails in the storage is answered with `internal`, because
+  the user may be stored all the same. Before, it was `invalid_request`, which says that
+  nothing was changed (#2840).
+- Random-token bootstrap commits the token's path and digest record before account insertion. If an account flush is uncertain, the file and record are kept because the account may already exist with that token as its password. A later boot can replace an orphan record only when its tracked file is absent, or is the default one and still matches the recorded digest; changed or unrelated token material is refused and left untouched.
+- User administration resolves accounts by exact stored spelling first, then by the normalized login form; replies use the stored spelling. `DROP USER` is the exception: it requires the exact stored spelling. Another spelling returns `not_found`, or `existed: false` with `if_exists`. In the interactive shell without `--yes`, `user drop` first resolves and displays the actual stored name and requires that exact name as confirmation; scripted `user drop ... --yes` sends only the supplied spelling and does not resolve an alias locally. Use the spelling from `user list` or the startup warning for a legacy account.
+- A legacy `Admin` stored with uppercase letters cannot log in and cannot be renamed. `recover-superuser` refuses non-login-form accounts and does not promote ordinary ones. It refuses a changed or mismatching tracked token file; if its file record is missing or the tracked file is already absent, no old file is deleted. An orphan token record whose account no longer exists can be retired during recovery, and a present file is removed only when its digest matches. A free bootstrap name can create a separate superuser only when none exists; it does not repair an old account. Keep a verified offline backup and do not reinitialize data. Before promoting a bootstrap account that may still use its one-time token as password, set a known password in the token-authenticated session or drop and recreate it.
+
+- A subscription start failure or deferral is persisted in `status_message` with its reason; a stale binding generation cannot replace or clear the current subscription's note. A successful start clears the current note.
+- Cursor page metadata now reports the requested `page_size`, accurate `has_next`, and the total number of rows in the entire query on every page when `count_total` is set (#2854).
 - Transactional batches retain the repository instance selected when the transaction opens, so a name swap before table resolution cannot divert reads or writes to a replacement repository (#2877).
 - Embedded API: a request of an interactive transaction uses the repository it was checked
   against, also when a rename gives the name to another one in between; before, it could leave
   a record lock in the other repository for ever. A COMMIT whose future is dropped before its
   first poll releases the locks of the transaction (#2868).
+- Filters: a decimal stored in a record is compared with a whole column of an earlier result as with
+  one value of it. `IN` did not find `1.50` in a column with `1.5`, and `NOT IN` gave the row (#2864).
+  The same for `contains_any`, `contains_all` and lists. In both `contains` filters a column
+  (`[].field`) now stands for its values, not for one list; `contains_all` is not met when a row of the
+  column lacks the field.
 - Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
 - A `dictionary_mismatch` retry follows each client's refusal rules; a marker
   is not needed for every safe retry. For a batch containing a `call`, only the

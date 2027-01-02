@@ -91,8 +91,11 @@ impl ShamirClient {
     ) -> Result<PromiseRaw<'env, Buffer>> {
         self.reply(env, core::LostOutcome::Unknown, move |client| {
             Box::pin(async move {
-                client.set_superuser(&user, on).await?;
-                Ok::<_, core::ClientError>(DbResponse::SuperuserSet { user, on })
+                let stored_user = client.set_superuser_stored_name(&user, on).await?;
+                Ok::<_, core::ClientError>(DbResponse::SuperuserSet {
+                    user: stored_user,
+                    on,
+                })
             })
         })
     }

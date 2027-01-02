@@ -192,8 +192,19 @@ describe('a reply', () => {
       credential_version: 4,
     };
     const view = { ...key, public_key: new Uint8Array([1, 2]), created_at_ns: 1000n, credential_version: 4n };
-    expect(fromNamedReply({ kind: 'auth_keys_listed', keys: [key] })).toEqual({ kind: 'auth_keys_listed', keys: [view] });
-    expect(fromNamedReply({ kind: 'auth_key_added', key })).toEqual({ kind: 'auth_key_added', key: view });
+    expect(fromNamedReply({ kind: 'sessions_ended', count: 2 })).toEqual({ kind: 'sessions_ended', count: 2, user: null });
+    const listed = fromNamedReply({ kind: 'auth_keys_listed', keys: [key] });
+    expect(listed).toEqual({ kind: 'auth_keys_listed', keys: [view], user: null });
+    expect(fromNamedReply({
+      kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: { $bin: 'BwgJ' }, expires_at_ns: 5000, user: 'alice',
+    })).toEqual({
+      kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: new Uint8Array([7, 8, 9]), expires_at_ns: 5000n, user: 'alice',
+    });
+    expect(fromNamedReply({ kind: 'auth_key_added', key })).toEqual({ kind: 'auth_key_added', key: view, user: null });
+    expect(fromNamedReply({ kind: 'auth_key_added', key, user: 'alice' })).toEqual({ kind: 'auth_key_added', key: view, user: 'alice' });
+    expect(fromNamedReply({ kind: 'auth_key_revoked', kid: 'k-1' })).toEqual({ kind: 'auth_key_revoked', kid: 'k-1', user: null });
+    expect(fromNamedReply({ kind: 'auth_key_revoked', kid: 'k-1', user: 'alice' })).toEqual({ kind: 'auth_key_revoked', kid: 'k-1', user: 'alice' });
+    expect(() => fromNamedReply({ kind: 'auth_key_revoked', kid: 'k-1', user: false } as never)).toThrow('invalid auth key response user');
     expect(fromNamedReply({
       kind: 'activity_page',
       page: {

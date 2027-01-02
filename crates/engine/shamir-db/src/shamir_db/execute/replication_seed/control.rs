@@ -166,43 +166,6 @@ pub(super) async fn check_owners(
 }
 
 impl ShamirDb {
-    pub(crate) async fn validate_seed_profile_change(
-        &self,
-        profile: &str,
-        proposed: &[crate::query::admin::ReplStream],
-    ) -> Result<(), SeedRefusal> {
-        for row in rows(self, "subscriptions")
-            .await
-            .map_err(SeedRefusal::storage)?
-        {
-            if row["profile"].as_str() != Some(profile) {
-                continue;
-            }
-            // A profile that does not exist yet has no current streams to protect.
-            let current = match streams(self, profile).await {
-                Ok(current) => current,
-                Err(SeedRefusal::Storage) => return Err(SeedRefusal::Storage),
-                Err(_) => Vec::new(),
-            };
-            for stream in current {
-                let Some(name) = stream.scope.repo else {
-                    continue;
-                };
-                let Some(repo) = self
-                    .get_db(&stream.scope.db)
-                    .and_then(|db| db.get_repo(&name))
-                else {
-                    continue;
-                };
-                if let Some(receipt) = receipt(&repo).await? {
-                    if !matches_scope(proposed, &receipt) {
-                        return Err(SeedRefusal::WrongScope);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
     pub(crate) async fn validate_seed_resume_action(
         &self,
         record: &QueryValue,

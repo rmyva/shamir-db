@@ -856,6 +856,7 @@ fn auth_key_response_variants_numeric_roundtrip() {
             28,
             DbResponse::AuthKeysListed {
                 keys: vec![auth_key_view(Some(9999)), auth_key_view(None)],
+                user: Some("alice".into()),
             },
         ),
         (
@@ -864,19 +865,85 @@ fn auth_key_response_variants_numeric_roundtrip() {
                 challenge_id: "ch-1".into(),
                 nonce: vec![7, 8, 9],
                 expires_at_ns: 5000,
+                user: Some("bob".into()),
             },
         ),
         (
             30,
             DbResponse::AuthKeyAdded {
                 key: auth_key_view(None),
+                user: Some("carol".into()),
             },
         ),
-        (31, DbResponse::AuthKeyRevoked { kid: "k-1".into() }),
+        (
+            31,
+            DbResponse::AuthKeyRevoked {
+                kid: "k-1".into(),
+                user: Some("dave".into()),
+            },
+        ),
     ];
     for (id, response) in cases {
         let bytes = wire_encode(&response).expect("numeric encode");
         assert_eq!(&bytes[..2], &[0x81, id], "prefix for id {id}");
+        let decoded = wire_decode::<DbResponse>(&bytes).expect("numeric decode");
+        assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
+    }
+}
+
+#[test]
+fn response_user_uses_the_appended_numeric_field_id() {
+    let cases = [
+        (
+            1,
+            DbResponse::AuthKeysListed {
+                keys: Vec::new(),
+                user: Some("alice".into()),
+            },
+        ),
+        (
+            3,
+            DbResponse::AuthKeyEnrollmentChallenge {
+                challenge_id: "ch-1".into(),
+                nonce: vec![1, 2, 3],
+                expires_at_ns: 5,
+                user: Some("alice".into()),
+            },
+        ),
+        (
+            1,
+            DbResponse::AuthKeyAdded {
+                key: auth_key_view(None),
+                user: Some("alice".into()),
+            },
+        ),
+        (
+            1,
+            DbResponse::AuthKeyRevoked {
+                kid: "k-1".into(),
+                user: Some("alice".into()),
+            },
+        ),
+        (
+            1,
+            DbResponse::SessionsEnded(crate::wire::db_message::SessionsEnded {
+                count: 1,
+                user: Some("alice".into()),
+            }),
+        ),
+    ];
+
+    for (field_id, response) in cases {
+        let bytes = wire_encode(&response).expect("numeric encode");
+        let root = rmpv::decode::read_value(&mut &bytes[..]).expect("numeric MessagePack");
+        let payload = root.as_map().expect("response enum map")[0].1.clone();
+        let user = payload
+            .as_map()
+            .expect("response payload map")
+            .iter()
+            .find_map(|(key, value)| (key.as_u64() == Some(field_id)).then_some(value))
+            .expect("appended user field");
+        assert_eq!(user.as_str(), Some("alice"), "field id {field_id}");
         let decoded = wire_decode::<DbResponse>(&bytes).expect("numeric decode");
         assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
     }

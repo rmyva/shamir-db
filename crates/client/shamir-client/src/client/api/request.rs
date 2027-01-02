@@ -188,9 +188,23 @@ impl Client {
     /// On a closed client, returns an already-ended handle (empty stream,
     /// [`SubscriptionHandle::termination`] carrying the close cause).
     pub fn subscribe_push(&self, sub_id: u64) -> SubscriptionHandle {
+        self.subscribe_push_mode(sub_id, false)
+    }
+
+    /// Register a strict live subscription. On the first queue overflow, the
+    /// retained prefix drains and the handle ends with `overflowed() == true`.
+    pub fn subscribe_push_strict(&self, sub_id: u64) -> SubscriptionHandle {
+        self.subscribe_push_mode(sub_id, true)
+    }
+
+    fn subscribe_push_mode(&self, sub_id: u64, strict: bool) -> SubscriptionHandle {
         let (tx, rx) = tokio::sync::mpsc::channel(CLIENT_SUB_CHANNEL_CAP);
         let (term_tx, term_rx) = tokio::sync::oneshot::channel();
-        let _ = self.state.subs.register(sub_id, tx.clone(), term_tx);
+        if strict {
+            let _ = self.state.subs.register_strict(sub_id, tx.clone(), term_tx);
+        } else {
+            let _ = self.state.subs.register(sub_id, tx.clone(), term_tx);
+        }
         SubscriptionHandle::new(sub_id, rx, tx.downgrade(), self.state.subs.clone(), term_rx)
     }
 
@@ -240,7 +254,9 @@ impl Client {
     /// idiomatic [`futures::Stream`] of records — see
     /// [`crate::cursor_stream::CursorStream`] for the full contract
     /// (pagination, error propagation, and the cleanup tradeoff around
-    /// dropping the stream without calling `close()`).
+    /// dropping the stream without calling `close()`). The cursor makes the
+    /// pages itself: a query with a `limit`, `offset`, `page` or `after` ends
+    /// the stream with an error before anything is sent.
     /// `scopes` is the mandatory §B.6 scope fence (repo name + the
     /// server-issued 16-byte dictionary incarnation). OWNER DECISION
     /// pending: the client has no plumbing to learn the incarnation from

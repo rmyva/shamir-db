@@ -173,6 +173,50 @@
       "code": "server_busy",
       "names_operation": false,
       "outcome": "not_applied"
+    },
+    {
+      "name": "publication_name_taken",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "first": {
+              "create_publication": "feed",
+              "scopes": [{"db": "app", "repo": "main"}]
+            }
+          }
+        }
+      },
+      "code": "exists",
+      "names_operation": false,
+      "outcome": "not_applied"
+    },
+    {
+      "name": "user_name_taken_in_a_batch",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "first": {
+              "create_user": "ada",
+              "password": "a long password",
+              "roles": [],
+              "hmac": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+            }
+          }
+        }
+      },
+      "code": "user_exists",
+      "names_operation": false,
+      "outcome": "not_applied"
     }
   ]
 }

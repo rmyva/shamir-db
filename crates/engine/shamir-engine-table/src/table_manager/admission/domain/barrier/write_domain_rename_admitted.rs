@@ -2,6 +2,7 @@ use std::str::FromStr;
 
 use super::index_rename_start::{HashRename, RenameOp};
 use super::TableManager;
+use futures::StreamExt;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
@@ -12,6 +13,144 @@ use shamir_types::time::unix_millis;
 use shamir_types::types::record_id::RecordId;
 
 impl TableManager {
+    /// Reconcile in-progress DROP/RENAME and failed sorted-index statuses.
+    pub(crate) async fn reconcile_orphan_ddl_statuses(&self) -> DbResult<()> {
+        let prefix = bytes::Bytes::from_static(b"ddl_op:");
+        let stream = self
+            .info_store
+            .scan_prefix_stream(prefix, shamir_tunables::store_defaults::MAINT_SCAN_BATCH);
+        futures::pin_mut!(stream);
+        let mut statuses = Vec::new();
+        while let Some(batch) = stream.next().await {
+            for (key, value) in batch? {
+                let Some(raw_id) = key.as_ref().strip_prefix(b"ddl_op:") else {
+                    continue;
+                };
+                let Some(op_id) = RecordId::try_from_bytes(raw_id) else {
+                    log::warn!("DDL status reconciliation skipped a malformed status key");
+                    continue;
+                };
+                let status = match shamir_index::base_index::ddl_op_log::decode_op_status(&value) {
+                    Ok(Some(status)) if status.op_id == op_id => status,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        log::warn!("DDL status reconciliation skipped a malformed status: {error}");
+                        continue;
+                    }
+                };
+                let in_progress = matches!(&status.state, DdlOpState::InProgress);
+                let failed_sorted = matches!(&status.state, DdlOpState::Failed { .. })
+                    && matches!(
+                        &status.kind,
+                        DdlOpKind::DropSortedIndex { .. } | DdlOpKind::RenameSortedIndex { .. }
+                    );
+                let known_drop_or_rename = matches!(
+                    &status.kind,
+                    DdlOpKind::DropHashIndex { .. }
+                        | DdlOpKind::DropUniqueHashIndex { .. }
+                        | DdlOpKind::DropSortedIndex { .. }
+                        | DdlOpKind::DropIndex2 { .. }
+                        | DdlOpKind::RenameHashIndex { .. }
+                        | DdlOpKind::RenameUniqueHashIndex { .. }
+                        | DdlOpKind::RenameSortedIndex { .. }
+                        | DdlOpKind::RenameIndex2 { .. }
+                );
+                if known_drop_or_rename && (in_progress || failed_sorted) {
+                    statuses.push(status);
+                }
+            }
+        }
+
+        if statuses.is_empty() {
+            return Ok(());
+        }
+        let interner = self.interner.get().await?;
+        for mut status in statuses {
+            let in_progress = matches!(&status.state, DdlOpState::InProgress);
+            let completed = self
+                .ddl_op_catalogue_completed(&status.kind, interner)
+                .await
+                .unwrap_or_else(|| {
+                    log::error!(
+                        "unresolved interned names for DDL operation id={} kind={:?}",
+                        status.op_id,
+                        status.kind
+                    );
+                    false
+                });
+            if completed {
+                status.state = DdlOpState::SucceededViaCrashRecovery {
+                    completed_at_restart: unix_millis(),
+                };
+            } else if in_progress {
+                status.state = DdlOpState::Failed {
+                    fault: shamir_query_types::wire::WireFault::code(
+                        shamir_query_types::wire::WireFaultCode::Internal,
+                    ),
+                };
+            } else {
+                continue;
+            }
+            shamir_index::base_index::ddl_op_log::write_op_status(&self.info_store, &status)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether catalogue state proves completion.
+    async fn ddl_op_catalogue_completed(
+        &self,
+        kind: &DdlOpKind,
+        interner: &shamir_types::core::interner::Interner,
+    ) -> Option<bool> {
+        let id = |name: &str| interner.get_ind(name).map(|key| key.id());
+        Some(match kind {
+            DdlOpKind::DropHashIndex { index_name } => {
+                let id = id(index_name)?;
+                !self.index_manager.index_exists(id)
+            }
+            DdlOpKind::DropUniqueHashIndex { index_name } => {
+                let id = id(index_name)?;
+                !self.index_manager.unique_index_exists(id)
+            }
+            DdlOpKind::DropSortedIndex { index_name } => {
+                let id = id(index_name)?;
+                self.sorted_indexes.find_by_name_interned(id).is_none()
+            }
+            DdlOpKind::DropIndex2 { index_name } => {
+                let id = id(index_name)?;
+                self.index2_registry().get_by_name(id).await.is_none()
+            }
+            DdlOpKind::RenameHashIndex { old_name, new_name } => {
+                let old_id = id(old_name)?;
+                let new_id = id(new_name)?;
+                !self.index_manager.index_exists(old_id) && self.index_manager.index_exists(new_id)
+            }
+            DdlOpKind::RenameUniqueHashIndex { old_name, new_name } => {
+                let old_id = id(old_name)?;
+                let new_id = id(new_name)?;
+                !self.index_manager.unique_index_exists(old_id)
+                    && self.index_manager.unique_index_exists(new_id)
+            }
+            DdlOpKind::RenameSortedIndex { old_name, new_name } => {
+                let old_id = id(old_name)?;
+                let new_id = id(new_name)?;
+                self.sorted_indexes.find_by_name_interned(old_id).is_none()
+                    && self.sorted_indexes.find_by_name_interned(new_id).is_some()
+            }
+            DdlOpKind::RenameIndex2 { old_name, new_name } => {
+                let old_id = id(old_name)?;
+                let new_id = id(new_name)?;
+                let old_exists = self.index2_registry().get_by_name(old_id).await.is_some();
+                let new_exists = self.index2_registry().get_by_name(new_id).await.is_some();
+                !old_exists && new_exists
+            }
+            DdlOpKind::CreateHashIndex { .. }
+            | DdlOpKind::CreateUniqueHashIndex { .. }
+            | DdlOpKind::Other => return None,
+        })
+    }
+
     pub async fn recover_hash_renames_admitted(&self, permit: &RepoWritePermit) -> DbResult<()> {
         self.write_domain.debug_check_permit(permit);
         let regular_renames = self.index_manager.load_renaming_list(false).await?;
@@ -225,9 +364,9 @@ impl TableManager {
 
     /// S5c-X admitted twin — caller already holds repo admission.
     ///
-    /// The status of `op_id` is written when the rename begins: one that is
-    /// refused leaves none. One that has begun and fails ends as `Failed`; its
-    /// tombstone stays, and the next open finishes it.
+    /// The status of `op_id` is written when the rename begins. Refused renames leave none;
+    /// begun failures end as `Failed`, except a regular hash `ServerBusy` rolled back cleanly
+    /// (target and tombstone removed), which clears its matching `InProgress` for same-id retry.
     pub async fn rename_index_admitted(
         &self,
         old_name: &str,
@@ -303,12 +442,9 @@ impl TableManager {
         // EVERY family that matches `old_name` — not just one — silently
         // renaming every colliding sibling instead of the single index the
         // caller meant. A full redesign (explicit per-family disambiguator)
-        // is out of scope here (tracked as #1025); this is the low-risk
-        // "detect and refuse" the R0-C brief permits.
-        let matching_families = [is_regular, is_unique, is_sorted, is_index2]
-            .iter()
-            .filter(|&&m| m)
-            .count();
+        // is out of scope (#1025); this is the low-risk "detect and refuse" option.
+        let matching_families =
+            is_regular as u8 + is_unique as u8 + is_sorted as u8 + is_index2 as u8;
         if matching_families > 1 {
             return Err(shamir_storage::error::DbError::Internal(format!(
                 "index '{old_name}' exists in {matching_families} different index families \
@@ -379,8 +515,34 @@ impl TableManager {
             };
 
             // Create the new index FIRST (registers + backfills under new_id).
-            self.create_index_for(new_name, &path_refs, Some(&rename), permit)
-                .await?;
+            // A ServerBusy from Phase D can arrive after the rename tombstone
+            // and the Building target are durable (the orphan commit became
+            // uncertain during the backfill). That refusal must not leave the
+            // rename resumable: remove only the new target, keep the old one,
+            // then clear this rename's tombstone so reopen cannot replay it.
+            let create_result = self
+                .create_index_for(new_name, &path_refs, Some(&rename), permit)
+                .await;
+            if matches!(
+                &create_result,
+                Err(shamir_storage::error::DbError::ServerBusy(_))
+            ) && rename.op.has_begun()
+                && self
+                    .index_manager
+                    .get_index_definition(new_id)
+                    .is_some_and(|def| def.state == shamir_index::state::IndexState::Building)
+            {
+                self.index_manager.clear_build_in_flight(new_id);
+                self.drop_index_admitted(new_name, None, permit).await?;
+                self.index_manager
+                    .clear_from_renaming(false, old_id)
+                    .await?;
+                rename
+                    .op
+                    .clear_in_progress_after_clean_rollback(&kind)
+                    .await?;
+            }
+            create_result?;
 
             // #997 test seam — park here (tombstone written, new index created,
             // old index NOT yet dropped) if a test installed the pause hook.
@@ -633,7 +795,12 @@ impl TableManager {
                 )
                 .await?;
             self.write_domain.sync_wal().await?;
+            self.sorted_indexes
+                .begin_rename_sorted(old_id, new_id)
+                .await?;
             op.begin(kind.clone()).await;
+            // The tombstone is durable before InProgress; a refused rename
+            // has no tombstone/status, so open cannot replay a rejected call.
             // #1067: thread op_id + the resolved string names down so the
             // terminal DdlOpStatus write (inside rename_index_sorted, before
             // its own tombstone clear) carries the caller's correlation id —

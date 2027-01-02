@@ -181,9 +181,32 @@ describe('concurrent cold requests', () => {
       lowerForWire(cache, r);
       return OK();
     };
+    const firstWrite = execute({ w: insert('t', { age: 1 }) });
+    const otherWrite = execute({ w: insert('t', { name: 'x' }) });
+    await Promise.all([session.send(firstWrite, send), session.send(otherWrite, send)]);
+    expect(server.log).toEqual(['dump main', 'touch main age', 'touch main name']);
+  });
+
+  it('share one dump and preserve concurrent cold read misses as absent', async () => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const slow = <A extends unknown[], R>(f: (...args: A) => Promise<R>) => async (...args: A) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return f(...args);
+    };
+    server.dump = slow(server.dump.bind(server));
+    server.touch = slow(server.touch.bind(server));
+    const session = new NumericSession(cache, server);
+    const absent = new Map<string, ReadonlySet<string>>();
+    const send = async (r: object, names: ReadonlyMap<string, ReadonlySet<string>>) => {
+      names.forEach((fields, repo) => absent.set(repo, new Set([...(absent.get(repo) ?? []), ...fields])));
+      lowerForWire(cache, r, names);
+      return OK();
+    };
     const other = execute({ r: Query.from('t').where(filter.eq('name', 'x')).build() });
     await Promise.all([session.send(read, send), session.send(other, send)]);
-    expect(server.log).toEqual(['dump main', 'touch main age', 'touch main name']);
+    expect(server.log).toEqual(['dump main']);
+    expect(absent.get('main')).toEqual(new Set(['age', 'name']));
   });
 });
 
@@ -313,7 +336,7 @@ describe('a host transport with its own ShamirDbError class', () => {
     expect(sent).toBe(2);
   });
 
-  it('retries a legacy unmarked Node error for a non-call read', async () => {
+  it('retries a legacy unmarked Node error for a write without a call', async () => {
     let sent = 0;
     const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
     await expect(session.send(write, async () => {

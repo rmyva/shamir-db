@@ -1,84 +1,11 @@
-//! #2836 — an index rename that is refused changes nothing, at the next open
-//! either, and its request id can run again.
+//! #2836 — refusal, successful rename and final-status regressions.
 
-use std::sync::Arc;
-
-use shamir_index::base_index::ddl_op_log;
+use super::refused_rename_support::{Family, Stores};
 use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
 use shamir_storage::error::DbError;
-use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
-use shamir_tx::mvcc_store::newest_versions_above;
-use shamir_tx::{MvccStore, RepoTxGate};
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-
-use crate::TableManager;
-
-#[derive(Clone, Copy, Debug)]
-enum Family {
-    Regular,
-    Unique,
-    Sorted,
-}
-
-impl Family {
-    async fn create(self, table: &TableManager, name: &str) {
-        let created = match self {
-            Self::Regular => table.create_index(name, &["n"]).await,
-            Self::Unique => table.create_unique_index(name, &["n"]).await,
-            Self::Sorted => table.create_sorted_index(name, &["n"]).await,
-        };
-        created.unwrap();
-    }
-
-    async fn exists(self, table: &TableManager, name: &str) -> bool {
-        match self {
-            Self::Regular => table.index_exists(name).await,
-            Self::Unique => table.unique_index_exists(name).await,
-            Self::Sorted => table.sorted_index_exists(name).await,
-        }
-    }
-}
-
-struct Stores {
-    data: Arc<dyn Store>,
-    info: Arc<dyn Store>,
-    history: Arc<dyn Store>,
-}
-
-impl Stores {
-    fn new() -> Self {
-        let store = || Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
-        Self {
-            data: store(),
-            info: store(),
-            history: store(),
-        }
-    }
-
-    async fn open(&self) -> (TableManager, Arc<RepoTxGate>) {
-        let newest = newest_versions_above(self.history.as_ref(), 0, |_| false)
-            .await
-            .unwrap();
-        let last = newest.map_or(0, |newest| newest.highest);
-        let gate = Arc::new(RepoTxGate::new(last, 1));
-        let mvcc = MvccStore::new(Arc::clone(&self.history), Arc::clone(&gate));
-        let table =
-            TableManager::create("t".into(), Arc::clone(&self.data), Arc::clone(&self.info))
-                .await
-                .unwrap()
-                .with_mvcc_store(Arc::new(mvcc))
-                .with_changefeed(Arc::clone(&gate));
-        (table, gate)
-    }
-
-    async fn state(&self, id: RecordId) -> Option<DdlOpState> {
-        let status = ddl_op_log::read_op_status(&self.info, &id).await.unwrap();
-        status.map(|status| status.state)
-    }
-}
 
 /// A commit breaks off after the rename has waited for the others and before it
 /// holds the writers out.

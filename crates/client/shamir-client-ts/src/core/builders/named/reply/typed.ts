@@ -12,6 +12,7 @@ import { decodeActivityPage } from '../../admin/activity/decode.js';
 import {
   decodeAuthKeyAdded,
   decodeAuthKeyEnrollmentChallenge,
+  decodeAuthKeyRevoked,
   decodeAuthKeysListed,
 } from '../../admin/auth-key/decode.js';
 import { NamedFormError, placeText, type Step } from '../error.js';
@@ -154,12 +155,29 @@ export function typedReply(reply: Members, batch: unknown): NamedReply {
         return exact(withMembers({ records: exactRecords(reply, ['seq', 'offset', 'time_ns']) }), ['ring_id']);
       case 'read_audit':
         return withMembers({ records: exactRecords(reply, ['seq', 'time_ns']) });
-      case 'auth_keys_listed':
-        return withMembers({ keys: decodeAuthKeysListed(reply).keys });
-      case 'auth_key_enrollment_challenge':
-        return withMembers({ expires_at_ns: decodeAuthKeyEnrollmentChallenge(reply).expires_at_ns });
-      case 'auth_key_added':
-        return withMembers({ key: decodeAuthKeyAdded(reply).key });
+      case 'auth_keys_listed': {
+        const listed = decodeAuthKeysListed(reply);
+        return withMembers({ keys: listed.keys, user: listed.user });
+      }
+      case 'auth_key_enrollment_challenge': {
+        const challenge = decodeAuthKeyEnrollmentChallenge(reply);
+        return withMembers({ expires_at_ns: challenge.expires_at_ns, user: challenge.user });
+      }
+      case 'auth_key_added': {
+        const added = decodeAuthKeyAdded(reply);
+        return withMembers({ key: added.key, user: added.user });
+      }
+      case 'auth_key_revoked': {
+        const revoked = decodeAuthKeyRevoked(reply);
+        return withMembers({ kid: revoked.kid, user: revoked.user });
+      }
+      case 'sessions_ended': {
+        const user = reply['user'];
+        if (user !== undefined && user !== null && typeof user !== 'string') {
+          throw new TypeError('sessions_ended user must be a string or null');
+        }
+        return withMembers({ user: user ?? null });
+      }
       default:
         return reply;
     }

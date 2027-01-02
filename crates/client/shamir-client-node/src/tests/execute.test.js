@@ -84,7 +84,9 @@ class NativeClient {
   recordIdBytes() { return Buffer.alloc(16, 9); }
   authKeyEnrollmentTranscript(...args) { return args; }
   hmacTagHex(canonical) { return canonical.toString('hex'); }
-  openSubscription(id) { subscriptionCalls.push(['open', id]); }
+  openSubscription(id, strict) {
+    subscriptionCalls.push(['open', id, ...(strict === undefined ? [] : [strict])]);
+  }
   async nextPush() {
     if (holdPush !== undefined) {
       holdPush.entered();
@@ -229,11 +231,13 @@ test('a refused stale dictionary is learned again and the batch sent once more',
 
 test('a read of a never-written field needs no write access', async () => {
   const { Batch, Query, filter } = await builders();
-  const client = start('dump_empty', faultReply(3), 'ack');
+  const { decodeBatch } = await codec();
+  const client = start('dump_empty', 'ack');
   await client.execute('shop', Batch.create('r')
     .add('r', Query.from('items').where(filter.eq('id', 'a')))
     .build());
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(decodeBatch(sent[1].bytes).queries['0'].op.where.field, [MAX_U64]);
 });
 
 test('each client instance has one dictionary cache; a reconnected one starts anew', async () => {
@@ -398,6 +402,8 @@ async function codec() {
   };
 }
 const ROW = { _id: ID1, id: 'a', min: 1 };
+// A successful unsubscribe returns its typed grant echo, not an empty ack.
+const unsubscribeGrantReply = Buffer.from('8103810084000001810082019004810a8200c3010702900400', 'hex');
 const byId = async () => {
   const { Query, filter } = await builders();
   return Query.from('items').where(filter.eq('id', 'a'));
@@ -434,6 +440,19 @@ test('a cursor carries its scope fence and yields named rows page by page', asyn
   assert.equal(create.scopes[0].repo, 'main');
   assert.equal(sent[1].bytes.toString('hex'), hex('create_cursor'));
   assert.equal(decodeRequest(sent[2].bytes).op, 'fetch_next');
+});
+
+// Red before (#2839): the page was sent, and the server dropped it.
+test('a cursor over a query with a page of its own is refused and sends nothing', async () => {
+  const text = { message: 'a cursor gives all rows, page by page: its query has no limit, offset, page or after' };
+  for (const page of [q => q.limit(5), q => q.offset(1), q => q.page(1, 5), q => q.after(['a'])]) {
+    const client = start();
+    await assert.rejects(client.createCursor('shop', page(await byId()), 1), text);
+    const cursor = await client.streamCursor('shop', page(await byId()), 1);
+    await assert.rejects(cursor.next(), text);
+    await cursor.close();
+    assert.equal(sent.length, 0);
+  }
 });
 
 test('a Node cursor abort before send stays known and sends nothing', async () => {
@@ -541,8 +560,12 @@ test('late pushes of released subscriptions never starve a new one', async () =>
   for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 1);
   await drained(50n, 1);
   assert.deepEqual(
-    subscriptionCalls.filter(([op]) => op === 'open').map(([, id]) => Number(id)),
-    [1, 2, 3, 4, 50],
+    subscriptionCalls.filter(([op]) => op === 'open'),
+    [['open', 1n, true], ['open', 2n, true], ['open', 3n, true], ['open', 4n, true], ['open', 50n, true]],
+  );
+  assert.deepEqual(
+    subscriptionCalls.filter(([op]) => op === 'close'),
+    [['close', 1n], ['close', 2n], ['close', 3n], ['close', 4n], ['close', 50n]],
   );
 });
 
@@ -776,14 +799,146 @@ test('runLive hands out the handles of the TypeScript client', async () => {
   const { subs } = await db.runLive(db.batch('read')
     .add('rows', Query.from('items'))
     .add('pick', Query.from('items').select(['id', 'max']))
-    .subscribe('sub', { store: 'main', table: 'items' }));
-  const events = [];
-  for await (const event of subs.sub) events.push(event);
-  assert.deepEqual(events.map(event => event.kind), ['event', 'slow_consumer']);
-  assert.deepStrictEqual((await subs.sub.nameData(events[0])).value, { id: 'a', min: 1 });
-  assert.deepEqual(subscriptionCalls.filter(([op]) => op === 'open'), [['open', 7n]]);
+    .subscribe('sub', { store: 'main', table: 'items' }), { maxQueuedEvents: 8 });
+  assert.equal(subs.sub.maxQueuedEvents, 8);
+  const first = await subs.sub.next();
+  assert.equal(first.done, false);
+  assert.equal(first.value.kind, 'event');
+  assert.deepStrictEqual((await subs.sub.nameData(first.value)).value, { id: 'a', min: 1 });
+  await assert.rejects(subs.sub.next(), error =>
+    error instanceof wrapper.SubscriptionEndedError &&
+    error.name === 'SubscriptionEndedError' && error.code === 'subscription_ended' &&
+    error.reason.kind === 'slow_consumer' && error.reason.seq === 1 &&
+    error.retryable === false && error.unknownOutcome === false);
+  assert.deepEqual(await subs.sub.next(), { done: true, value: undefined });
+  assert.deepEqual(subscriptionCalls.filter(([op]) => op === 'open'), [['open', 7n, true]]);
   assert.deepEqual(subscriptionCalls.filter(([op]) => op === 'close'), [['close', 7n]]);
   assert.deepEqual(pushes.map(frame => frame.seq), [2n]);
+});
+
+test('runLive handles a native overflow marker after its retained prefix without another push', async () => {
+  const { Query } = await builders();
+  const client = await connected('dump_named', 'read', unsubscribeGrantReply);
+  const db = client.db('shop');
+  pushes = [
+    { kind: 'event', seq: 0n },
+    { kind: 'event', seq: 1n },
+    { kind: 'overflow', seq: 0n },
+  ];
+  const { subs } = await db.runLive(db.batch('overflow')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' }), { maxQueuedEvents: 512 });
+
+  const retained0 = await subs.sub.next();
+  const retained1 = await subs.sub.next();
+  assert.deepEqual([retained0.value.kind, retained0.value.seq], ['event', 0]);
+  assert.deepEqual([retained1.value.kind, retained1.value.seq], ['event', 1]);
+  await assert.rejects(subs.sub.next(), error =>
+    error instanceof wrapper.SubscriptionOverflowError && error.maxQueuedEvents === 512);
+  assert.equal(subs.sub.dropped, 1);
+  assert.deepEqual(pushes, [], 'the marker did not need a later push to trigger overflow');
+  assert.deepEqual(subscriptionCalls.slice(0, 2), [['open', 7n, true], ['close', 7n]]);
+
+  // Overflow is subscription-local: a later route still receives native pushes.
+  pushes = [{ kind: 'event', seq: 0n }];
+  let resolveOther;
+  const other = new Promise(resolve => { resolveOther = resolve; });
+  client.subscriptions.register(8n, resolveOther);
+  assert.equal((await other).seq, 0);
+  const beforeUnsubscribe = sent.length;
+  await subs.sub.unsubscribe();
+  assert.equal(sent.length, beforeUnsubscribe + 1, 'unsubscribe after overflow still sends the server op');
+  assert.equal(subscriptionCalls.filter(([op, id]) => op === 'close' && id === 7n).length, 1);
+  assert.deepEqual(subscriptionCalls.slice(0, 2), [['open', 7n, true], ['close', 7n]]);
+});
+
+test('runLive preserves same-sequence gap and closed frames', async () => {
+  const { Query } = await builders();
+  const client = await connected('dump_named', 'read');
+  const db = client.db('shop');
+  pushes = [
+    { kind: 'gap', seq: 100n, gapAt: 50n },
+    { kind: 'closed', seq: 100n },
+  ];
+  const { subs } = await db.runLive(db.batch('gap-closed')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' }), { maxQueuedEvents: 512 });
+
+  const gap = await subs.sub.next();
+  assert.equal(gap.value.kind, 'gap');
+  assert.equal(gap.value.seq, 100);
+  assert.equal(gap.value.gap_at, 50);
+  await assert.rejects(subs.sub.next(), error =>
+    error instanceof wrapper.SubscriptionEndedError && error.reason.kind === 'closed' && error.reason.seq === 100);
+  assert.deepEqual(subscriptionCalls, [['open', 7n, true], ['close', 7n]]);
+});
+
+test('runLive detects a sequence gap before forwarding the surviving push', async () => {
+  const { Query } = await builders();
+  const client = await connected('dump_named', 'read');
+  const db = client.db('shop');
+  pushes = [
+    { kind: 'event', seq: 0n },
+    { kind: 'event', seq: 2n },
+    { kind: 'event', seq: 3n },
+  ];
+  const { subs } = await db.runLive(db.batch('gap')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' }), { maxQueuedEvents: 512 });
+
+  const retained = await subs.sub.next();
+  assert.equal(retained.value.kind, 'event');
+  assert.equal(retained.value.seq, 0);
+  await assert.rejects(subs.sub.next(), error =>
+    error instanceof wrapper.SubscriptionOverflowError && error.maxQueuedEvents === 512);
+  assert.deepEqual(pushes.map(frame => frame.seq), [3n], 'the frame after the gap was not forwarded');
+  assert.deepEqual(subscriptionCalls, [['open', 7n, true], ['close', 7n]]);
+});
+
+test('runLive treats a nonzero first sequence as a gap', async () => {
+  const { Query } = await builders();
+  const client = await connected('dump_named', 'read');
+  const db = client.db('shop');
+  pushes = [{ kind: 'event', seq: 4n }, { kind: 'event', seq: 5n }];
+  const { subs } = await db.runLive(db.batch('initial-gap')
+    .add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' }), { maxQueuedEvents: 512 });
+
+  await assert.rejects(subs.sub.next(), error =>
+    error instanceof wrapper.SubscriptionOverflowError && error.maxQueuedEvents === 512);
+  assert.deepEqual(pushes.map(frame => frame.seq), [5n], 'the first nonzero frame was not forwarded');
+  assert.deepEqual(subscriptionCalls, [['open', 7n, true], ['close', 7n]]);
+});
+
+test('runLive accepts the maximum public queue bound and rejects values outside it', async () => {
+  const { Query } = await builders();
+  const client = await connected('dump_named', 'read');
+  const db = client.db('shop');
+  const batch = db.batch('bounded').add('rows', Query.from('items'))
+    .add('pick', Query.from('items').select(['id', 'max']))
+    .subscribe('sub', { store: 'main', table: 'items' });
+  const sentBeforeValidation = sent.length;
+  for (const maxQueuedEvents of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 65_537]) {
+    await assert.rejects(db.runLive(batch, { maxQueuedEvents }), RangeError);
+  }
+  assert.equal(sent.length, sentBeforeValidation);
+
+  const { subs } = await db.runLive(batch, { maxQueuedEvents: 65_536 });
+  assert.equal(subs.sub.maxQueuedEvents, 65_536);
+});
+
+test('subscription failure constructors are exported with the TypeScript SDK names', async () => {
+  const sdk = await builders();
+  const ended = new sdk.SubscriptionEndedError({ kind: 'slow_consumer', seq: 3 });
+  assert.ok(ended instanceof wrapper.SubscriptionEndedError);
+  assert.equal(ended.reason.seq, 3);
+  const overflow = new sdk.SubscriptionOverflowError(4);
+  assert.ok(overflow instanceof wrapper.SubscriptionOverflowError);
+  assert.equal(overflow.maxQueuedEvents, 4);
 });
 
 test('a signal ends a call as in TypeScript', async () => {

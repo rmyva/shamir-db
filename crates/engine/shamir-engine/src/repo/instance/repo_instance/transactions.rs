@@ -171,6 +171,14 @@ impl RepoInstance {
         crate::meta::repl_bookmark::load_replication_bookmark(&info_store).await
     }
 
+    /// The bookmark up to which the rows of the leader can be read here. The
+    /// durable one is a moment ahead of them while a batch is being published.
+    pub async fn visible_replication_bookmark(&self) -> DbResult<u64> {
+        // In this order: whoever sees the new bookmark sees its ceiling too.
+        let durable = self.replication_bookmark().await?;
+        Ok(durable.min(self.core.bookmark_ceiling()))
+    }
+
     /// Engine-side safe detachment from replication (#2626).
     ///
     /// DB-caller contract: invoke AFTER the subscription's lease has

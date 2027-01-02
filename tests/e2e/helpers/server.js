@@ -229,7 +229,7 @@ async function startServer({
  *
  * `replicatorUser`/`replicatorPassword` — credentials of the `replicator`
  * role account already created on the LEADER (see 16-replication.test.js
- * Scenario 1: `createScramUser(user, pw, ['replicator'])` + OPEN db/repo/
+ * Scenario 1: `createScramUser(user, pw, [])`, `setReplicator(user, true)` + OPEN db/repo/
  * table access so the non-superuser replicator session can read).
  *
  * Returns the same `{ host, port, user, password, stop, logs }` shape as

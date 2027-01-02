@@ -643,7 +643,7 @@ A read does not silently skip parts of a query: an unsupported combination is a 
 * `history` and `asOf` do not support vector search.
 * `vector_similarity` without a ready index, inside `or`/`not`, and also in `delete`, `update`, `when` and a subscription is refused (see [06-search.md](./06-search.md)).
 * Outside `having` a filter cannot refer to a `select` result; `_id` is not available in a filter. `computed` takes `cmp` from `eq`, `ne`, `gt`, `gte`, `lt`, `lte` without `expr_args`.
-* A keyset key is only indexable scalars (not a list, not an object, not `NaN`). A cursor with `explain` is not created.
+* A keyset key is only indexable scalars (not a list, not an object, not `NaN`). A cursor with `explain` is not created, and neither is one over a query with `limit`, `offset`, `page` or `after`: a cursor gives all rows.
 * For keyset page requirements and cursor behavior, see [Pages](../reference/OQL.md#pages).
 * The `ORDER BY` of a grouped query names a grouping field (or a path inside it), a selected field or a selected result (`count`, `sum_price`, a client alias). A group has no `_id`.
 
@@ -687,8 +687,7 @@ const qr = await db.query('users')
 const total = qr.pagination?.total_count; // needed for UI pagination
 ```
 
-`countTotal()` — return the total number of records in the reply (needed for UI
-pagination). The result is in `qr.pagination.total_count`.
+`countTotal()` returns the total number of records matching the query, not just the records remaining after the current page (needed for UI pagination). The result is in `qr.pagination.total_count`. For cursor queries with `count_total`, each page repeats this whole-query total.
 
 ## What is worth knowing already (a small dose)
 

@@ -28,6 +28,19 @@ impl PrincipalResolver for KnownNames {
     fn resolve(&self, _id: u64) -> Option<PrincipalInfo> {
         None // only resolve_by_name matters here
     }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        let principals = self.list();
+        principals
+            .iter()
+            .find(|principal| principal.name == name)
+            .or_else(|| {
+                let login_form = name.to_lowercase();
+                principals
+                    .iter()
+                    .find(|principal| principal.name == login_form)
+            })
+            .cloned()
+    }
     fn list(&self) -> Vec<PrincipalInfo> {
         self.0
             .iter()
@@ -221,6 +234,6 @@ async fn drop_user_of_a_resolvable_principal_still_reaches_the_port() {
     shamir
         .execute_as(Actor::System, "testdb", &req)
         .await
-        .expect("a resolvable principal is dropped through the port");
+        .expect("exact stored spelling reaches the port");
     assert_eq!(port.drop_calls(), ["holder"]);
 }

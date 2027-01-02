@@ -8343,6 +8343,104 @@
       }
     },
     {
+      "name": "read grouped city keys under distinct aliases",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "empty",
+      "covers": [
+        "BatchOp:from",
+        "FilterValue:QueryRef",
+        "NavStep:All",
+        "NavStep:ProjectedColumn"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "grouped": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "field",
+                    "path": [
+                      "home",
+                      "city"
+                    ],
+                    "alias": "home_city"
+                  },
+                  {
+                    "type": "field",
+                    "path": [
+                      "work",
+                      "city"
+                    ],
+                    "alias": "work_city"
+                  },
+                  {
+                    "type": "count_all"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "home",
+                    "city"
+                  ],
+                  [
+                    "work",
+                    "city"
+                  ]
+                ]
+              }
+            },
+            "home": {
+              "from": "users",
+              "where": {
+                "op": "eq",
+                "field": [
+                  "city"
+                ],
+                "value": {
+                  "$query": "grouped",
+                  "path": "[].home_city"
+                }
+              }
+            },
+            "work": {
+              "from": "users",
+              "where": {
+                "op": "eq",
+                "field": [
+                  "city"
+                ],
+                "value": {
+                  "$query": "grouped",
+                  "path": "[].work_city"
+                }
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078300820081008300a57573657273018200938101820092cffffffffffffffffecfffffffffffffffff01008101820092cffffffffffffffffdcfffffffffffffffff0101810381000201c20382009292cffffffffffffffffecfffffffffffffffff92cffffffffffffffffdcfffffffffffffffff0292000101c301820081008300a57573657273018200910001c2028100820091cfffffffffffffffff01810882000001920281040001c302820081008300a57573657273018200910001c2028100820091cfffffffffffffffff01810882000001920281040101c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41003030303030303030303030303030303",
+      "names": {
+        "main": {
+          "read": [
+            "city",
+            "home",
+            "work"
+          ],
+          "write": []
+        }
+      }
+    },
+    {
       "name": "read $query of a field of a row",
       "kind": "request",
       "db": "app",
@@ -11214,10 +11312,10 @@
       "hex": "810283000501a36170700286000102c2078200820081008200a5757365727301820091810182009102010001c201c301820081418300ac70656f706c652e61756469740191810882000001920281040002a46d61696e01c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
       "names": {
         "main": {
-          "read": [],
-          "write": [
+          "read": [
             "name"
-          ]
+          ],
+          "write": []
         }
       }
     },
@@ -11965,9 +12063,10 @@
       "hex": "810283000501a36170700286000102c2078300830081018200a575736572730291c40881c40108a36f6c6401c3038103820091030181024101830081018200a575736572730291c40a81c40108a56164756c7401c303811381009281158100810382009103018102418103820091030181021202830081018200a575736572730291c40a81c40108a5796f756e6701c303811581008114810092810382009103018102418103820091030181021208c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
       "names": {
         "main": {
-          "read": [],
+          "read": [
+            "age"
+          ],
           "write": [
-            "age",
             "body"
           ]
         }
@@ -16426,7 +16525,8 @@
             "revoked_at_ns": 9999,
             "credential_version": 4
           }
-        ]
+        ],
+        "user": null
       },
       "hex": "811c8100928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704"
     },
@@ -16445,7 +16545,8 @@
         "nonce": {
           "$bin": "BwgJ"
         },
-        "expires_at_ns": 5000
+        "expires_at_ns": 5000,
+        "user": null
       },
       "hex": "811d8300a463682d3101c40307080902cd1388"
     },
@@ -16471,7 +16572,8 @@
           "created_at_ns": 1000,
           "revoked_at_ns": null,
           "credential_version": 4
-        }
+        },
+        "user": null
       },
       "hex": "811e81008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c00704"
     },
@@ -16486,9 +16588,114 @@
       ],
       "named": {
         "kind": "auth_key_revoked",
-        "kid": "k-1"
+        "kid": "k-1",
+        "user": null
       },
       "hex": "811f8100a36b2d31"
+    },
+    {
+      "name": "dbresponse-auth-keys-listed-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "list_auth_keys",
+      "covers": [
+        "DbResponse:auth_keys_listed"
+      ],
+      "named": {
+        "kind": "auth_keys_listed",
+        "keys": [
+          {
+            "kid": "k-1",
+            "algorithm": "ed25519",
+            "public_key": {
+              "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+            },
+            "fingerprint": "fp",
+            "label": "lab",
+            "created_at_ns": 1000,
+            "revoked_at_ns": null,
+            "credential_version": 4
+          },
+          {
+            "kid": "k-2",
+            "algorithm": "ed25519",
+            "public_key": {
+              "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+            },
+            "fingerprint": "fp",
+            "label": "lab",
+            "created_at_ns": 1000,
+            "revoked_at_ns": 9999,
+            "credential_version": 4
+          }
+        ],
+        "user": "alice"
+      },
+      "hex": "811c8200928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f070401a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-enrollment-challenge-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "begin_auth_key_enrollment",
+      "covers": [
+        "DbResponse:auth_key_enrollment_challenge"
+      ],
+      "named": {
+        "kind": "auth_key_enrollment_challenge",
+        "challenge_id": "ch-1",
+        "nonce": {
+          "$bin": "BwgJ"
+        },
+        "expires_at_ns": 5000,
+        "user": "alice"
+      },
+      "hex": "811d8400a463682d3101c40307080902cd138803a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-added-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "add_auth_key",
+      "covers": [
+        "DbResponse:auth_key_added"
+      ],
+      "named": {
+        "kind": "auth_key_added",
+        "key": {
+          "kid": "k-1",
+          "algorithm": "ed25519",
+          "public_key": {
+            "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+          },
+          "fingerprint": "fp",
+          "label": "lab",
+          "created_at_ns": 1000,
+          "revoked_at_ns": null,
+          "credential_version": 4
+        },
+        "user": "alice"
+      },
+      "hex": "811e82008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c0070401a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-revoked-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "revoke_auth_key",
+      "covers": [
+        "DbResponse:auth_key_revoked"
+      ],
+      "named": {
+        "kind": "auth_key_revoked",
+        "kid": "k-1",
+        "user": "alice"
+      },
+      "hex": "811f8200a36b2d3101a5616c696365"
     },
     {
       "name": "typed-reply-export-start-receipt",
@@ -17312,9 +17519,26 @@
       ],
       "named": {
         "kind": "sessions_ended",
-        "count": 2
+        "count": 2,
+        "user": null
       },
       "hex": "8120810002"
+    },
+    {
+      "name": "dbresponse-sessions-ended-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "logout",
+      "covers": [
+        "DbResponse:sessions_ended"
+      ],
+      "named": {
+        "kind": "sessions_ended",
+        "count": 2,
+        "user": "alice"
+      },
+      "hex": "812082000201a5616c696365"
     },
     {
       "name": "dbresponse-rest-session-opened",
@@ -20391,6 +20615,48 @@
       "hex": "81038100840001018100810191811881009292a36f6e65a374776fa8746865207265706f029191000405"
     },
     {
+      "name": "reply grouped aliases",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "empty",
+      "request": "read grouped city keys under distinct aliases",
+      "covers": [
+        "Row:projection"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "grouped": {
+              "records": [
+                {
+                  "home_city": "Paris",
+                  "work_city": "Rome",
+                  "count": 3
+                }
+              ]
+            },
+            "home": {
+              "records": []
+            },
+            "work": {
+              "records": []
+            }
+          },
+          "execution_plan": [
+            [
+              "grouped",
+              "home",
+              "work"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "81038100840001018300810191811781008300a5506172697301a4526f6d65020301810190028101900291930001020405"
+    },
+    {
       "name": "reply with every kind of value",
       "kind": "reply",
       "db": "app",
@@ -22079,6 +22345,83 @@
         }
       },
       "place": "$.batch.queries.a.select.items[1]"
+    },
+    {
+      "name": "refused grouping keys with the same implicit label",
+      "kind": "refused",
+      "db": "app",
+      "dictionary": "full",
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "count_all"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "home",
+                    "city"
+                  ],
+                  [
+                    "work",
+                    "city"
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      },
+      "place": "$.batch.queries.a.group_by.fields[1]"
+    },
+    {
+      "name": "refused grouping key named like the count",
+      "kind": "refused",
+      "db": "app",
+      "dictionary": "full",
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "count_all",
+                    "alias": "city"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "address",
+                    "city"
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      },
+      "place": "$.batch.queries.a.group_by.fields[0]"
     },
     {
       "name": "refused number for a column label",
