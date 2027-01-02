@@ -17,7 +17,6 @@ doctest = false
 default = ["client", "server"]
 client = []
 server = ["dashmap", "parking_lot", "rustc-hash", "arc-swap", "scc", "shamir-collections"]
-durable-fjall = ["server", "fjall"]
 # Test seams of a running server; no production build enables it.
 test-util = ["server"]
 
@@ -69,8 +68,6 @@ rustc-hash = { version = "2.1", optional = true }
 # Concurrent session-index containers for the key-based login lane.
 scc = { version = "3.8", optional = true }
 shamir-collections = { path = "../../foundation/shamir-collections", optional = true }
-# Durable counter store (optional: durable-fjall feature)
-fjall = { version = "3.1.13", optional = true }
 
 [dev-dependencies]
 hex = "0.4"

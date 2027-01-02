@@ -12,7 +12,7 @@ doctest = false
 
 [dependencies]
 shamir-server-security = { path = "../shamir-server-security" }
-shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client", "durable-fjall"] }
+shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client"] }
 shamir-tunables = { path = "../../foundation/shamir-tunables" }
 shamir-private-dir = { path = "../../foundation/shamir-private-dir" }
 shamir-collections = { path = "../../foundation/shamir-collections" }

@@ -20,7 +20,7 @@ loom = ["dep:loom"]
 
 [dependencies]
 loom = { version = "0.7", optional = true }
-shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client", "durable-fjall"] }
+shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client"] }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }

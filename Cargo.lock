@@ -3658,7 +3658,6 @@ dependencies = [
  "bench-scale-tool",
  "dashmap",
  "ed25519-dalek",
- "fjall",
  "hex",
  "hkdf",
  "hmac",
