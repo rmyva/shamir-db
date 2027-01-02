@@ -2,4 +2,5 @@
 
 pub mod cut_reader;
 pub mod http_head;
+pub mod jack_request;
 pub mod tcp_frame;

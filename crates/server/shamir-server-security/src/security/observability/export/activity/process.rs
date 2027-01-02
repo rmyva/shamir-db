@@ -1,5 +1,5 @@
 //! Counters of the process as a whole: unclean shutdowns, lost audit events
-//! and log lines, logins.
+//! and log lines, authentication attempts on non-JACK listeners.
 
 use crate::security::observability::logging::lost_log_lines;
 use shamir_connect::server::handshake::AUTH_ATTEMPT_RESULTS;
@@ -32,7 +32,7 @@ pub(crate) fn register_process_counters() {
     metrics::describe_counter!(
         "auth_attempts_total",
         metrics::Unit::Count,
-        "Number of authentication attempts, bucketed by terminal result \
+        "Non-JACK listener authentication attempts (including SCRAM and sync); mcp-jack authentication refusals increment shamir_jack_connections_total{result=\"auth_unknown_key\"} (and other auth_* result labels), while post-auth rate-limit refusals increment shamir_jack_requests_total{outcome=\"not_run\"}; bucketed by terminal result \
          label: success / bad_proof / locked_out / unknown_user / \
          rate_limited / unsupported_version / policy / io_or_decode / admission"
     );

@@ -95,6 +95,6 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("shamir_gate_pending_versions",samples)
         for child in ("bucket","count","sum"): self.assertIn("shamir_query_duration_seconds_"+child,samples)
         rules,_=mi.load_rules(mi.ROOT/"deploy/alerts/shamir.rules.yml"); alerts=[r for g in rules["groups"] for r in g["rules"]]
-        self.assertEqual(len(alerts),30); self.assertFalse(any("node_filesystem" in r.get("expr","") for r in alerts))
+        self.assertEqual(len(alerts),31); self.assertEqual(sum(r.get("alert")=="ShamirJackAuthenticationRefused" for r in alerts),1); self.assertIn("shamir_jack_connections_total",samples); self.assertFalse(any("node_filesystem" in r.get("expr","") for r in alerts))
 
 if __name__=="__main__": unittest.main()
