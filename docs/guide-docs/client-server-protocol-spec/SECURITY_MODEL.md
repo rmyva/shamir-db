@@ -122,14 +122,18 @@ peer can have at most 64 KiB wait unread. Connection slots are counted per host
 no TLS and no login: every request is signed with a login key of the account and
 encrypted by mcp-jack. What the server answers to a verified request is signed with a
 separate key that the caller has pinned; refusals before that check are unsigned, and
-the caller must not believe more of them than their status. Whoever holds the key file
+an unsigned status is never proof of a database outcome after a write. Whoever holds the key file
 acts as the account and can enroll further login keys for it, so revoking the known key
 does not lock out a thief. Dropping the account does. Revoking its keys one by one works
 only after the thief is cut off from the server: he can enroll another key between two
 revocations.
 A request cannot be replayed, also not after a restart; the exception is an unencrypted
 request of `encryption: optional`, when the clock of the server was ahead and was set
-back before a restart. Details and the limits of these promises:
+back before a restart. After a write, every unsigned answer—including HTTP 503—leaves the
+outcome unknown; its status or body is not proof that the write did not run. After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance + 30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit).
+A verified signed `not_applied` is distinct: it proves no change, and the request may be
+retried only when `retryable` is true. Prefer safe idempotent writes or `expected_version`
+to make recovery safer. Details and the limits of these promises:
 [TRANSPORT_JACK.md](TRANSPORT_JACK.md).
 
 ## 3. Compromise Recovery (overview)
