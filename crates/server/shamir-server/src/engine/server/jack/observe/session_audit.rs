@@ -40,6 +40,33 @@ struct RefusalDetails<'a> {
     /// The mcp-jack id of the key, a hash of its public half.
     key_id: &'a str,
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_accounts: Option<usize>,
+}
+
+/// A refused login, with the additional retained account count for an inactive key.
+#[derive(Clone, Copy)]
+pub(in crate::engine::server::jack) struct RefusalReason {
+    reason: &'static str,
+    revoked_accounts: Option<usize>,
+}
+
+impl From<&'static str> for RefusalReason {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            revoked_accounts: None,
+        }
+    }
+}
+
+impl From<(&'static str, usize)> for RefusalReason {
+    fn from((reason, revoked_accounts): (&'static str, usize)) -> Self {
+        Self {
+            reason,
+            revoked_accounts: Some(revoked_accounts),
+        }
+    }
 }
 
 /// The network of an address, as every audit record names it.
@@ -107,8 +134,9 @@ pub(in crate::engine::server::jack) fn audit_login_refused(
     audit: &AuditChainWriter,
     origin: Origin<'_>,
     key_id: &str,
-    reason: &'static str,
+    reason: impl Into<RefusalReason>,
 ) {
+    let refusal = reason.into();
     append(
         audit,
         Event {
@@ -118,7 +146,11 @@ pub(in crate::engine::server::jack) fn audit_login_refused(
             subnet: origin.subnet,
             sid: None,
         },
-        &RefusalDetails { key_id, reason },
+        &RefusalDetails {
+            key_id,
+            reason: refusal.reason,
+            revoked_accounts: refusal.revoked_accounts,
+        },
         origin.now_ns,
     );
 }

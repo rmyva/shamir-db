@@ -1,6 +1,8 @@
 //! Listener construction, accept loop and shutdown.
 
 use std::future::Future;
+#[cfg(feature = "testsupport")]
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
@@ -11,6 +13,8 @@ use mcp_jack::server::http::HandlerBuilder;
 use mcp_jack::server::state::StateStore;
 use mcp_jack::server::verify::VerifierBuilder;
 use mcp_jack::user_key::ServerSigningKey;
+#[cfg(feature = "testsupport")]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -95,7 +99,57 @@ pub(crate) fn request_handler(
             JackEncryption::Optional => Encryption::Optional,
         })
         .build();
-    Ok(RequestHandler::new(layer, keys, dispatcher, limits))
+    Ok(RequestHandler::new(
+        layer,
+        keys,
+        dispatcher,
+        limits,
+        config.audience().to_owned(),
+    ))
+}
+
+/// TEST-ONLY: the request path of a listener over one byte stream, without a
+/// socket. The listener counts as started an hour ago.
+/// cancel-safe: NO — as `serve`.
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub async fn serve_stream<I>(
+    stream: I,
+    config: &JackServerConfig,
+    keys: Arc<dyn JackKeyStore>,
+    dispatcher: Arc<dyn JackDispatcher>,
+    response_key_seed: [u8; 32],
+) -> Result<(), JackServeError>
+where
+    I: AsyncRead + AsyncWrite + Unpin,
+{
+    let start = unix_seconds().saturating_sub(3600);
+    let handler = request_handler(config, keys, dispatcher, &response_key_seed, start)?;
+    let limits = *config.limits();
+    let hosts = Arc::new(AddressAdmission::with_limits(
+        limits.max_per_address,
+        limits.max_requests_per_address,
+        limits.buffered_bytes_per_address(),
+        limits.per_address_window,
+    ));
+    // The first connection of a host is within every quota.
+    let peer = hosts
+        .admit(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .map_err(|_| JackServeError::Verifier)?;
+    let outcome = Arc::new(AtomicU8::new(0));
+    let _outcome_guard = OutcomeGuard {
+        outcome: Arc::clone(&outcome),
+        observer: Arc::clone(config.observer()),
+    };
+    serve_connection(
+        stream,
+        Arc::new(handler),
+        Arc::new(peer),
+        CancellationToken::new(),
+        outcome,
+    )
+    .await;
+    Ok(())
 }
 
 /// [`serve`] with a given start, so that tests need not wait out [`earliest_signing_time`].

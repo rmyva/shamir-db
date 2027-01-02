@@ -1,6 +1,7 @@
 //! The form of a refusal, and that it always fits.
 
 use serde_json::{json, Value};
+use shamir_query_named::server::parse_with_draft;
 use shamir_query_named::Outcome;
 use shamir_query_types::read::QueryResult;
 use shamir_query_types::wire::preflight::encode_reply;
@@ -8,6 +9,7 @@ use shamir_query_types::wire::{CursorId, DbResponse, WireFaultCode};
 
 use crate::engine::server::jack::identity::SessionRefusal;
 use crate::engine::server::jack::reply::{cursor_of_page, not_applied, Refusal, MAX_REFUSAL_BYTES};
+use crate::engine::server::jack::request::{confirm, Unconfirmed};
 
 fn read(refusal: Refusal) -> Value {
     let json = refusal.into_json(7);
@@ -95,12 +97,23 @@ fn session_refusals_say_whether_waiting_helps() {
         (SessionRefusal::SessionLimit, "server_busy", true),
         (SessionRefusal::TooManyRequests, "server_busy", true),
         (SessionRefusal::RateLimited, "server_busy", true),
+        (SessionRefusal::KeyOpeningRateLimited, "server_busy", true),
+        (SessionRefusal::SubnetRateLimited, "server_busy", true),
         (SessionRefusal::Unavailable, "internal", true),
     ] {
         let reply = read(Refusal::from(refusal));
         assert_eq!(reply["code"], code, "{refusal:?}");
         assert_eq!(reply["retryable"], retryable, "{refusal:?}");
         assert_eq!(reply["outcome"], "not_applied", "{refusal:?}");
+        if refusal == SessionRefusal::KeyOpeningRateLimited {
+            let message = reply["message"].as_str().expect("key refusal message");
+            assert!(message.contains("2 openings per second"), "{reply}");
+        }
+        if refusal == SessionRefusal::SubnetRateLimited {
+            let message = reply["message"].as_str().expect("subnet refusal message");
+            assert!(message.contains("50 openings per second"), "{reply}");
+            assert!(message.contains("wait a second"), "{reply}");
+        }
     }
 }
 
@@ -169,4 +182,56 @@ fn a_refusal_from_before_the_handler_says_not_applied() {
             "fault": {"code": "access_denied", "repo": "main"}
         })
     );
+}
+
+/// Named texts changed by bytes, through what the listener does with a request
+/// before it has a dictionary: every refusal is bounded JSON that says nothing
+/// ran, and nothing panics.
+#[test]
+fn changed_requests_are_refused_within_bounds_or_confirmed() {
+    let seeds: [&[u8]; 3] = [
+        br#"{"op": "ping"}"#,
+        br#"{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1,
+            "queries": {"a": {"drop_table": "users", "hmac": "confirm"},
+            "b": {"drop_table": "notes"}}}}"#,
+        br#"{"op": "kick_sessions", "user": "bob", "hmac": "confirm"}"#,
+    ];
+    let bytes = b"{}[]\":,0x\\ \x80\xff$";
+    let mut state = 0x2802_u64;
+    let mut below = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).expect("below the bound")
+    };
+    for round in 0..3_000 {
+        let mut text = seeds[round % seeds.len()].to_vec();
+        for _ in 0..below(4) {
+            let at = below(text.len());
+            match below(3) {
+                0 => text[at] = bytes[below(bytes.len())],
+                1 => text.insert(at, bytes[below(bytes.len())]),
+                _ => text.truncate(at.max(1)),
+            }
+        }
+        match parse_with_draft(&text) {
+            Err(error) => {
+                let reply = read(Refusal::of_text(&error));
+                assert_eq!(reply["outcome"], "not_applied");
+            }
+            Ok((named, mut draft)) => {
+                if let Some(unconfirmed) = Unconfirmed::of(&named, &draft, true) {
+                    let limit = 768 + below(4096);
+                    let json = unconfirmed.refusal(limit).into_json(7);
+                    assert!(json.len() <= limit.min(4096), "{} bytes", json.len());
+                }
+                if let Err(refusal) = confirm(&mut draft, &[7; 32]) {
+                    read(refusal);
+                }
+            }
+        }
+        // Neither reads past bytes that are no reply.
+        let _ = cursor_of_page(&text);
+        let _ = not_applied(text);
+    }
 }

@@ -1,0 +1,1 @@
+1{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request","arguments":{"op":"tx_execute","query_version":5,"db":"app","tx_handle":{"$u64":"18446744073709551615"},"batch":{"id":1,"queries":{"a":{"insert_into":"users","values":[{"age":37}]}}}}}}

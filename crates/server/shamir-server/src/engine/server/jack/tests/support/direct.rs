@@ -31,7 +31,10 @@ impl Direct {
         let server = JackServer::start().await;
         server.caller("alice", false).await;
         let services = server.services.clone();
-        let keys = Arc::new(DirectoryKeys::new(Arc::clone(&services.user_dir)));
+        let keys = Arc::new(DirectoryKeys::new(
+            Arc::clone(&services.user_dir),
+            Arc::clone(&services.audit),
+        ));
         let sessions = Arc::new(KeySessions::new(services.clone(), "test", u64::MAX));
         let limits = FlowLimits {
             reply_bytes: 64 * 1024,

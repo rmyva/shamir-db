@@ -1,12 +1,15 @@
 //! The listener over a real transport, handler, directory and database, without
 //! the other listeners of a server.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use metrics::LocalRecorderGuard;
+use metrics_exporter_prometheus::PrometheusRecorder;
 use shamir_connect::common::crypto::{Ed25519Keypair, StoredKey};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
@@ -46,6 +49,10 @@ use crate::server::server_handle::HttpListenerOutcome;
 use crate::server_meta::ServerMetaStore;
 use crate::user_directory::{FjallUserDirectory, ScramDerivationGate};
 
+thread_local! {
+    static LOCAL_METRICS_RECORDER: RefCell<Option<LocalRecorderGuard<'static>>> = const { RefCell::new(None) };
+}
+
 pub(in crate::engine::server::jack::tests) const AUDIENCE: &str = "https://db.example.test/mcp";
 
 /// Keeps every audit record.
@@ -68,10 +75,22 @@ impl AuditAppender for KeptAudit {
 struct RoomyRuntime(Option<Runtime>);
 
 impl RoomyRuntime {
-    fn new() -> Self {
+    fn new(worker_threads: usize, recorder: Option<&'static PrometheusRecorder>) -> Self {
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .thread_stack_size(64 * 1024 * 1024)
+            .on_thread_start(move || {
+                if let Some(recorder) = recorder {
+                    LOCAL_METRICS_RECORDER.with(|slot| {
+                        *slot.borrow_mut() = Some(metrics::set_default_local_recorder(recorder));
+                    });
+                }
+            })
+            .on_thread_stop(|| {
+                LOCAL_METRICS_RECORDER.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            })
             .enable_all()
             .build();
         Self(Some(runtime.expect("runtime")))
@@ -116,16 +135,31 @@ pub(in crate::engine::server::jack::tests) struct JackServer {
 
 impl JackServer {
     pub(in crate::engine::server::jack::tests) async fn start() -> Self {
-        Self::start_with(|_| {}).await
+        Self::start_on(2, None, |_| {}).await
     }
 
     pub(in crate::engine::server::jack::tests) async fn start_with(
         change: impl FnOnce(&mut Config),
     ) -> Self {
+        Self::start_on(2, None, change).await
+    }
+
+    /// A one-worker listener with a recorder installed on its worker thread.
+    pub(in crate::engine::server::jack::tests) async fn start_with_local_recorder(
+        recorder: &'static PrometheusRecorder,
+    ) -> Self {
+        Self::start_on(1, Some(recorder), |_| {}).await
+    }
+
+    async fn start_on(
+        worker_threads: usize,
+        recorder: Option<&'static PrometheusRecorder>,
+        change: impl FnOnce(&mut Config),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = jack_config(dir.path());
         change(&mut config);
-        let runtime = RoomyRuntime::new();
+        let runtime = RoomyRuntime::new(worker_threads, recorder);
         let parts = runtime.run(Parts::start(config)).await;
         Self {
             addr: parts.addr,
