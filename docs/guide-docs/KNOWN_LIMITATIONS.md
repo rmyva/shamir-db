@@ -113,9 +113,11 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   Latest-state counter, secondary-index, MIN/MAX and sorted-order shortcuts
   are bypassed inside these transactions: reads scan the pinned MVCC snapshot
   plus the staged overlay, so large tables pay O(N), with sorting when needed.
-  Pessimistic reads retain latest-committed state with locks; non-transactional
-  reads retain their applicable shortcuts. This describes ordinary latest-mode
-  table reads, not explicit temporal reads or EXPLAIN. Sources:
+  A pessimistic read of a table it wrote scans that table with its staged
+  writes too; of a table it did not write it keeps latest-committed state
+  with locks, and non-transactional reads keep their applicable shortcuts.
+  This describes ordinary latest-mode table reads, not explicit temporal
+  reads or EXPLAIN. Sources:
   `crates/engine/shamir-engine-table/src/read/dispatch`,
   `crates/engine/shamir-engine-table/src/table_manager/accessors/table_manager_streaming.rs`.
 - **Snapshot/Serializable vector similarity trades ANN for exact ranking.**

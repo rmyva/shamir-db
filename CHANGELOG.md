@@ -236,6 +236,11 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- A `pessimistic` transaction that has written to a table reads that table with
+  its own inserted, updated and deleted rows in every form: equality, `in`,
+  range, `count(*)`, `min`/`max`, `order by ... limit` and a key cursor, with
+  or without an index. Before, the read answered from the indexes and counter
+  of committed rows. A transaction that did not write the table keeps them (#2891).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

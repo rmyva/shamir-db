@@ -248,6 +248,11 @@ async fn query(table: &TableManager, class: &str) -> ReadQuery {
             .where_(filter::eq(&*scope, "tag", "yes").unwrap())
             .build()
             .unwrap(),
+        "in" => q
+            .select(["score"])
+            .where_(filter::in_(&*scope, "tag", ["yes", "maybe"]).unwrap())
+            .build()
+            .unwrap(),
         "range" => q
             .select(["score"])
             .where_(filter::gte(&*scope, "score", 0).unwrap())
@@ -885,5 +890,68 @@ async fn tx_read_shortcut_snapshot_keyset_invalid_id_rejected() {
             table.read_tx(&q, &ctx, Some(&tx)).await,
             Err(DbError::Validation(message)) if message.contains("valid RecordId")
         ));
+    }
+}
+
+#[tokio::test]
+async fn tx_read_shortcut_pessimistic_own_writes_matrix() {
+    for isolation in [IsolationLevel::Pessimistic, IsolationLevel::Snapshot] {
+        for indexed in [false, true] {
+            for class in [
+                "counter", "min", "max", "base", "in", "range", "order", "keyset",
+            ] {
+                for mutation in ["insert", "update", "delete"] {
+                    let (repo, table, mut expected) = fixture(indexed).await;
+                    let committed = expected.clone();
+                    let (mut tx, _guard) = repo.begin_tx(isolation).await.unwrap();
+                    mutate(&table, &mut tx, &mut expected, mutation, class == "max").await;
+                    let q = query(&table, class).await;
+                    let actual = read(&table, &q, Some(&tx)).await;
+                    assert_oracle(&actual, class, &expected);
+                    assert!(
+                        actual.stats.as_ref().unwrap().index_used.is_none(),
+                        "{isolation:?} indexed={indexed} {class}/{mutation}"
+                    );
+                    if indexed || class != "keyset" {
+                        let outside = read(&table, &q, None).await;
+                        assert_oracle(&outside, class, &committed);
+                    } else {
+                        let interner = table.interner().get().await.unwrap();
+                        let refs = new_map();
+                        let ctx = FilterContext::new(interner, &refs);
+                        assert!(matches!(
+                            table.read_tx(&q, &ctx, None).await,
+                            Err(DbError::Validation(message))
+                                if message.contains("keyset pagination")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tx_read_shortcut_pessimistic_untouched_table_keeps_index() {
+    let (repo, table, rows) = fixture(true).await;
+    let (tx, _guard) = repo.begin_tx(IsolationLevel::Pessimistic).await.unwrap();
+    for class in ["counter", "min", "base", "range", "order", "keyset"] {
+        let result = read(&table, &query(&table, class).await, Some(&tx)).await;
+        assert_oracle(&result, class, &rows);
+        let used = result
+            .stats
+            .as_ref()
+            .and_then(|stats| stats.index_used.as_deref())
+            .unwrap_or_else(|| panic!("{class}: no shortcut or index used"));
+        let ok = match class {
+            "counter" => used == "__record_counter__",
+            "min" => used.starts_with("sorted_idx_") && used.ends_with("_min"),
+            "base" => used == "tag_idx",
+            "range" => used.starts_with("sorted_idx_"),
+            "order" => used.ends_with("_first_k"),
+            "keyset" => used.ends_with("_keyset"),
+            _ => false,
+        };
+        assert!(ok, "{class}: unexpected plan {used:?}");
     }
 }

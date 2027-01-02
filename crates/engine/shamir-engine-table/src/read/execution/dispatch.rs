@@ -354,13 +354,14 @@ impl TableManager {
             .map(|versions| Box::new(ctx.with_row_versions(versions)));
         let ctx = versioned_ctx.as_deref().unwrap_or(ctx);
 
-        // Latest-state counters/indexes cannot answer a snapshot + staged overlay.
-        // Snapshot/Serializable reads pay O(N) scans (and sorting when needed);
-        // Vector, text and functional search of a Pessimistic tx go the same
-        // way: index2 knows nothing of its writes. Its other reads, and reads
-        // outside a tx, keep the latest-committed shortcuts.
+        // Latest-state counters/indexes cannot answer a transaction's staged overlay.
+        // Snapshot/Serializable reads, and a Pessimistic tx that wrote this table,
+        // scan (and sort) from the staged overlay; vector, text and functional
+        // search of any Pessimistic tx stays on scans too: index2 knows nothing of
+        // its writes. Other Pessimistic reads, and reads outside a tx, keep the shortcuts.
         if tx.is_some_and(|t| {
             t.isolation != shamir_tx::IsolationLevel::Pessimistic
+                || t.write_set.contains_key(&self.table_token())
                 || query.r#where.as_ref().is_some_and(needs_search_index)
         }) {
             if let Some(fvq) = query.r#where.as_ref().and_then(snapshot_vector_query) {
