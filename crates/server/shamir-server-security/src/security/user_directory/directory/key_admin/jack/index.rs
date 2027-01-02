@@ -1,6 +1,7 @@
 //! Concurrent index of currently usable Jack authentication keys.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fjall::Keyspace;
@@ -26,9 +27,18 @@ struct JackKeyHint {
 
 type AccountEntries = Vec<(String, JackKeyHint)>;
 
+/// Outcome of reading one account's usable keys from storage.
+enum JackAccountRead {
+    Loaded(AccountEntries),
+    ReadFailed(fjall::Error),
+}
+
 pub(super) struct JackIndex {
     by_key_id: HashIndex<String, Vec<JackKeyHint>, THasher>,
     by_user_id: SccHashMap<[u8; 16], Vec<String>, THasher>,
+    dirty_accounts: SccHashMap<[u8; 16], (), THasher>,
+    has_dirty: AtomicBool,
+    read_fault_logged: AtomicBool,
 }
 
 impl JackIndex {
@@ -36,6 +46,9 @@ impl JackIndex {
         Self {
             by_key_id: HashIndex::with_hasher(THasher::default()),
             by_user_id: SccHashMap::with_hasher(THasher::default()),
+            dirty_accounts: SccHashMap::with_hasher(THasher::default()),
+            has_dirty: AtomicBool::new(false),
+            read_fault_logged: AtomicBool::new(false),
         }
     }
 }
@@ -43,6 +56,12 @@ impl JackIndex {
 pub(super) type ActiveJackKeyIndex = OnceLock<JackIndex>;
 
 impl FjallUserDirectory {
+    /// Make every later Jack-key account read fail with a storage error (tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn inject_jack_read_fault(&self, on: bool) {
+        self.jack_read_fault.store(on, Ordering::Release);
+    }
+
     /// Attach the active-key index with a single full scan of the directory.
     pub fn attach_jack_key_index(&self) -> Result<()> {
         if self.jack_key_index.get().is_some() {
@@ -66,10 +85,34 @@ impl FjallUserDirectory {
         let Some(index) = self.jack_key_index.get() else {
             return;
         };
-        for user_id in accounts {
-            let entries = self.read_jack_account(user_id).unwrap_or_default();
-            replace_account(index, user_id, entries);
+        let mut to_refresh = accounts.to_vec();
+        index.dirty_accounts.iter_sync(|user_id, _| {
+            to_refresh.push(*user_id);
+            true
+        });
+        let mut any_failed = false;
+        for user_id in to_refresh {
+            match self.read_jack_account(&user_id) {
+                JackAccountRead::Loaded(entries) => {
+                    let _ = index.dirty_accounts.remove_sync(&user_id);
+                    replace_account(index, &user_id, entries);
+                }
+                JackAccountRead::ReadFailed(error) => {
+                    // Keep the previous entries in the index and mark the account dirty
+                    // so the next lookup or refresh retries without a busy loop.
+                    any_failed = true;
+                    let _ = index.dirty_accounts.insert_sync(user_id, ());
+                    if !index.read_fault_logged.swap(true, Ordering::AcqRel) {
+                        tracing::warn!(
+                            user_id = ?user_id,
+                            %error,
+                            "Jack-key index account read failed; keeping previous entries and scheduling retry"
+                        );
+                    }
+                }
+            }
         }
+        index.has_dirty.store(any_failed, Ordering::Release);
     }
 
     /// What the index remembers of an identifier. Reads no store, so it can be asked before
@@ -101,6 +144,14 @@ impl FjallUserDirectory {
         let Some(index) = self.jack_key_index.get() else {
             return JackKeyLookup::Absent;
         };
+        if index.has_dirty.load(Ordering::Acquire) {
+            self.refresh_jack_accounts(&[]);
+            // Fail closed while any account's key ownership is unresolved:
+            // a dirty account may hold a duplicate of `key_id`.
+            if index.has_dirty.load(Ordering::Acquire) {
+                return JackKeyLookup::Absent;
+            }
+        }
         let Some(hints) = index
             .by_key_id
             .peek_with(key_id, |_, entries| entries.clone())
@@ -160,35 +211,37 @@ impl FjallUserDirectory {
         }
     }
 
-    fn read_jack_account(&self, user_id: &[u8; 16]) -> Option<AccountEntries> {
+    fn read_jack_account(&self, user_id: &[u8; 16]) -> JackAccountRead {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.jack_read_fault.load(Ordering::Acquire) {
+            return JackAccountRead::ReadFailed(fjall::Error::Io(std::io::Error::other(
+                "injected Jack-key account read failure",
+            )));
+        }
         let username = match self.user_id_index.get(user_id) {
             Ok(Some(value)) => match String::from_utf8(value.as_ref().to_vec()) {
                 Ok(username) => username,
                 Err(error) => {
-                    tracing::warn!(user_id = ?user_id, %error, "Jack-key index username decode failed");
-                    return None;
+                    return JackAccountRead::ReadFailed(fjall::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error,
+                    )));
                 }
             },
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(user_id = ?user_id, %error, "Jack-key index user-id read failed");
-                return None;
-            }
+            Ok(None) => return JackAccountRead::Loaded(Vec::new()),
+            Err(error) => return JackAccountRead::ReadFailed(error),
         };
         let user_blob = match self.users.get(username.as_bytes()) {
             Ok(Some(value)) => value,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(user_id = ?user_id, %error, "Jack-key index user read failed");
-                return None;
-            }
+            Ok(None) => return JackAccountRead::Loaded(Vec::new()),
+            Err(error) => return JackAccountRead::ReadFailed(error),
         };
         let Ok(user) = strict_decode_user(user_blob.as_ref()) else {
             tracing::warn!(user_id = ?user_id, "Jack-key index user record decode failed");
-            return None;
+            return JackAccountRead::Loaded(Vec::new());
         };
         if user.user_id_array() != Some(*user_id) || user.disabled || user.credentials_quarantined {
-            return None;
+            return JackAccountRead::Loaded(Vec::new());
         }
 
         let user_name: Arc<str> = username.into();
@@ -196,28 +249,25 @@ impl FjallUserDirectory {
         for guard in self.auth_keys.prefix(&user_id[..]) {
             let (stored_key, value) = match guard.into_inner() {
                 Ok(pair) => pair,
-                Err(error) => {
-                    tracing::warn!(user_id = ?user_id, %error, "Jack-key index key read failed");
-                    return None;
-                }
+                Err(error) => return JackAccountRead::ReadFailed(error),
             };
             let raw_key = stored_key.as_ref();
             let Some(kid_bytes) = raw_key.get(user_id.len()..) else {
                 tracing::warn!(user_id = ?user_id, "Jack-key index encountered a malformed key id");
-                return None;
+                return JackAccountRead::Loaded(Vec::new());
             };
             let Ok(kid) = std::str::from_utf8(kid_bytes) else {
                 tracing::warn!(user_id = ?user_id, "Jack-key index encountered a non-UTF-8 key id");
-                return None;
+                return JackAccountRead::Loaded(Vec::new());
             };
             let Ok(record) = decode_auth_key(kid, value.as_ref()) else {
                 tracing::warn!(user_id = ?user_id, kid, "Jack-key index encountered a malformed key record");
-                return None;
+                return JackAccountRead::Loaded(Vec::new());
             };
             if record.algorithm == AuthKeyAlgorithm::Ed25519 {
                 let Ok(public_key) = <[u8; 32]>::try_from(record.public_key.as_slice()) else {
                     tracing::warn!(user_id = ?user_id, kid, "Jack-key index encountered a malformed Ed25519 key");
-                    return None;
+                    return JackAccountRead::Loaded(Vec::new());
                 };
                 if !record.is_active() || record.credential_version != user.credential_epoch {
                     continue;
@@ -233,7 +283,7 @@ impl FjallUserDirectory {
                 ));
             }
         }
-        Some(entries)
+        JackAccountRead::Loaded(entries)
     }
 
     #[cfg(test)]

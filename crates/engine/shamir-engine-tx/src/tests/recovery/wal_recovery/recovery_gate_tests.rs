@@ -13,7 +13,9 @@
 //! survives a restart on the file segment.)
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
+use shamir_storage::error::DbError;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
@@ -248,6 +250,40 @@ async fn recovered_floor_survives_a_second_restart() {
         gate.assign_next_version() > 25,
         "the recovered floor (25) must survive a second restart"
     );
+}
+
+/// A WAL read error during the inflight pre-scan must refuse to open the
+/// gate (leaving it uninitialised and retryable) instead of caching a floor
+/// seeded only from the marker.
+#[tokio::test]
+async fn tx_gate_refuses_open_when_wal_inflight_scan_fails_then_retries() {
+    let tempdir = tempfile::TempDir::new().expect("tempdir");
+    let path = tempdir.path().to_path_buf();
+    let record = rid(7);
+    let body = InnerValue::Str("v10".into()).to_bytes().unwrap();
+
+    {
+        let seed = open_disk("r", path.clone(), vec![TableConfig::new("t")]).await;
+        let info = seed.tx_info_store().await.unwrap();
+        save_last_committed(&info, 7).await.unwrap();
+    }
+    seed_inflight_put(&path, "t", record, body, 10).await;
+
+    let repo = open_disk("r", path.clone(), vec![TableConfig::new("t")]).await;
+
+    repo.core
+        .inflight_scan_failures
+        .store(1, Ordering::Release);
+
+    let err = repo.tx_gate().await.err().expect("tx_gate must fail");
+    assert!(
+        matches!(err, DbError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+        "expected injected PermissionDenied, got {err:?}"
+    );
+    assert!(repo.initialized_tx_gate().is_none());
+
+    let gate = repo.tx_gate().await.unwrap();
+    assert_eq!(gate.assign_next_version(), 11);
 }
 
 /// Audit §1.7 regression: `persist_markers` must write the MONOTONIC max

@@ -19,7 +19,9 @@ use shamir_engine::VisibleOutcome;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 
+use crate::shamir_db::shamir_db::FAIL_SUBSCRIBE_CHANGELOG_FOR_TEST;
 use crate::shamir_db::ShamirDb;
+use crate::DbError;
 
 fn assert_cascade_drop_failed(err: crate::query::batch::BatchError, what: &str) {
     match err {
@@ -178,4 +180,41 @@ async fn bounded_journal_wrappers_distinguish_missing_and_present_repo() {
         .expect("repo exists");
     assert_eq!(legacy.events, page.read.events);
     assert_eq!(legacy.gap_at, page.read.gap_at);
+}
+
+#[tokio::test]
+async fn subscribe_changelog_propagates_feed_open_error() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    db.create_db("sub-db").await.expect("create_db");
+    db.add_repo(
+        "sub-db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()),
+    )
+    .await
+    .unwrap();
+
+    let Err(err) = FAIL_SUBSCRIBE_CHANGELOG_FOR_TEST
+        .scope("injected changefeed open failure".to_string(), async {
+            db.subscribe_changelog("sub-db", "main").await
+        })
+        .await
+    else {
+        panic!("subscribe_changelog must propagate the feed-open error");
+    };
+    assert!(
+        matches!(&err, DbError::Storage(msg) if msg.contains("injected changefeed open failure")),
+        "expected DbError::Storage with the injected reason, got {err:?}"
+    );
+
+    let rx = db
+        .subscribe_changelog("sub-db", "main")
+        .await
+        .expect("feed opens outside the fault scope")
+        .expect("repo exists");
+    drop(rx);
+    assert!(db
+        .subscribe_changelog("missing-db", "main")
+        .await
+        .unwrap()
+        .is_none());
 }

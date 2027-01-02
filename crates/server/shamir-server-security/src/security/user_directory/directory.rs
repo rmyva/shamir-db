@@ -123,6 +123,9 @@ pub struct FjallUserDirectory {
     /// Fails a batch commit before it writes.
     #[cfg(any(test, feature = "test-hooks"))]
     commit_fault: AtomicBool,
+    /// Fails Jack-key index account reads with a storage error.
+    #[cfg(any(test, feature = "test-hooks"))]
+    jack_read_fault: AtomicBool,
 }
 
 impl core::fmt::Debug for FjallUserDirectory {
@@ -191,6 +194,8 @@ impl FjallUserDirectory {
             persist_fault: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             commit_fault: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            jack_read_fault: AtomicBool::new(false),
         })
     }
 

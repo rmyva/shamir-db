@@ -12,6 +12,11 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::engine::table::InternerReadView;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_SUBSCRIBE_CHANGELOG_FOR_TEST: String;
+}
+
 impl ShamirDb {
     /// Decode a changefeed `RecordChange.value` byte slice (MessagePack
     /// encoded `InnerValue` with interned `u64` map keys) back into a
@@ -135,28 +140,29 @@ impl ShamirDb {
             return Ok(None);
         };
         let _control = self.lock_replication_control().await;
-        let receiver = repo_instance.subscribe_changelog().await.ok();
-        let wrapped = receiver.map(|receiver| {
-            super::super::revocation::receiver::ChangelogReceiver::new(
-                receiver,
-                (*self.changelog_receivers).clone(),
-                db.to_string(),
-                repo.to_string(),
-            )
-        });
-        if let Some(wrapped) = &wrapped {
-            self.changelog_receivers
-                .register(db, repo, wrapped.delivery_gate());
-            if self.quarantined_read_reason(db, repo).is_some() {
-                wrapped.delivery_gate().close();
-            }
+        #[cfg(test)]
+        let receiver = if let Ok(reason) = FAIL_SUBSCRIBE_CHANGELOG_FOR_TEST.try_with(|r| r.clone())
+        {
+            Err(DbError::Storage(reason))
+        } else {
+            repo_instance.subscribe_changelog().await
+        };
+        #[cfg(not(test))]
+        let receiver = repo_instance.subscribe_changelog().await;
+        let receiver = receiver?;
+        let wrapped = super::super::revocation::receiver::ChangelogReceiver::new(
+            receiver,
+            (*self.changelog_receivers).clone(),
+            db.to_string(),
+            repo.to_string(),
+        );
+        self.changelog_receivers
+            .register(db, repo, wrapped.delivery_gate());
+        if self.quarantined_read_reason(db, repo).is_some() {
+            wrapped.delivery_gate().close();
         }
         drop(_control);
-        if let Some(wrapped) = wrapped {
-            Ok(Some(wrapped))
-        } else {
-            Ok(None)
-        }
+        Ok(Some(wrapped))
     }
 
     /// Resumable pull from a repo's durable changelog journal (Phase 3b).

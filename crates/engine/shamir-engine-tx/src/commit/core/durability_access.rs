@@ -29,6 +29,19 @@ use std::time::Duration;
 /// Rows read and written per delta chunk.
 const VECTOR_REPAIR_BATCH: usize = 1000;
 
+/// The per-repo WAL directory: `<name>.shamirwal` beside `dir` (never `OsString::push`
+/// on the full path, which breaks on trailing separators).
+pub(super) fn wal_dir_for_repo(dir: &std::path::Path) -> std::path::PathBuf {
+    match dir.file_name() {
+        Some(name) => {
+            let mut n = name.to_os_string();
+            n.push(".shamirwal");
+            dir.with_file_name(n)
+        }
+        None => dir.join("shamirwal"),
+    }
+}
+
 /// Give each row the vector its surviving state has, as a new delta chunk and
 /// in the live graph. Only `Ready` vector backends are written: the delta
 /// counter of a `Failed` one is not seeded and chunk 0 would be overwritten.
@@ -201,14 +214,7 @@ impl RepoCore {
                 // `sync` is a no-op, so a timer would be pointless.
                 let group = match &self.durability_handle.wal_dir {
                     Some(dir) => {
-                        let wal_dir = match dir.file_name() {
-                            Some(name) => {
-                                let mut n = name.to_os_string();
-                                n.push(".shamirwal");
-                                dir.with_file_name(n)
-                            }
-                            None => dir.join("shamirwal"),
-                        };
+                        let wal_dir = wal_dir_for_repo(dir);
                         // F6b: the WAL is a DIRECTORY of numbered segments
                         // (`NNNNNNNN.wal`), not a single `repo.wal`. The
                         // project is pre-release with an atomic flip (no

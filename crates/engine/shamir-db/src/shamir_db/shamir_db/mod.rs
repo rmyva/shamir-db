@@ -16,6 +16,8 @@ mod tests;
 pub use access::DictionaryPass;
 #[cfg(test)]
 pub(crate) use catalog::group_tables_by_repo;
+#[cfg(test)]
+pub(crate) use catalog::FAIL_SUBSCRIBE_CHANGELOG_FOR_TEST;
 pub(crate) use catalog::{database_name_case_duplicate, database_name_duplicate_refusal};
 pub use catalog::{
     database_name_refusal_rule, is_reserved_db_name, ArtifactKind, ExpiredOwnerWait,

@@ -81,6 +81,9 @@ pub struct RepoCore {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub background_drainer_disabled: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub inflight_scan_failures: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Held strongly by foreground repo clones only. Dropping the last one closes
@@ -138,6 +141,8 @@ impl RepoCore {
             clean_horizon_test_state: Arc::new(std::sync::OnceLock::new()),
             #[cfg(any(test, feature = "test-util"))]
             background_drainer_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
+            inflight_scan_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 

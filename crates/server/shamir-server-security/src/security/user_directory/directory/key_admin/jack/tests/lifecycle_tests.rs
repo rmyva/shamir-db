@@ -545,6 +545,73 @@ fn malformed_account_key_is_evicted_and_later_writes_still_refresh() {
 }
 
 #[test]
+fn failed_account_refresh_keeps_old_keys_and_next_refresh_restores_truth() {
+    let tmp = TempDir::new().expect("tempdir");
+    let directory = open_attached(&tmp);
+    let user_id = user(&directory, "alice");
+    let (kid1, key_id1) = enroll(&directory, "alice", 71);
+    assert_matches_scan(&directory, &key_id1);
+
+    directory.inject_jack_read_fault(true);
+    let (_kid2, key_id2) = enroll(&directory, "alice", 72);
+    assert_eq!(
+        directory.jack_snapshot(),
+        vec![(key_id1.clone(), user_id, kid1.clone())]
+    );
+    assert_eq!(directory.lookup_jack_key(&key_id1), JackKeyLookup::Absent);
+
+    directory.inject_jack_read_fault(false);
+    assert!(matches!(
+        directory.lookup_jack_key(&key_id2),
+        JackKeyLookup::One { .. }
+    ));
+    assert_matches_scan(&directory, &key_id1);
+    assert_matches_scan(&directory, &key_id2);
+    assert_eq!(directory.jack_snapshot().len(), 2);
+}
+
+#[test]
+fn failed_refresh_on_duplicate_key_recovers_to_ambiguous_on_lookup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let directory = open_attached(&tmp);
+    let alice_id = user(&directory, "alice");
+    let bob_id = user(&directory, "bob");
+    let (public_key, key_id) = key(73);
+    directory
+        .enroll_auth_key(
+            "alice",
+            AuthKeyAlgorithm::Ed25519,
+            &public_key,
+            "one",
+            "actor",
+            1,
+        )
+        .expect("enroll alice");
+    assert_matches_scan(&directory, &key_id);
+
+    directory.inject_jack_read_fault(true);
+    directory
+        .enroll_auth_key(
+            "bob",
+            AuthKeyAlgorithm::Ed25519,
+            &public_key,
+            "two",
+            "actor",
+            1,
+        )
+        .expect("enroll bob");
+    assert_eq!(directory.lookup_jack_key(&key_id), JackKeyLookup::Absent);
+
+    directory.inject_jack_read_fault(false);
+    let mut expected_ids = vec![alice_id, bob_id];
+    expected_ids.sort_unstable();
+    assert!(matches!(
+        directory.lookup_jack_key(&key_id),
+        JackKeyLookup::Ambiguous { ref user_ids } if user_ids == &expected_ids
+    ));
+}
+
+#[test]
 fn removed_account_does_not_resolve() {
     let tmp = TempDir::new().expect("tempdir");
     let directory = open_attached(&tmp);

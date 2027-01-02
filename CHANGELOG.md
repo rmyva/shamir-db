@@ -236,6 +236,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Storage and index read errors are no longer swallowed: opening a repository refuses to cache a low version floor when its WAL cannot be read, `subscribe_changelog` returns the feed error instead of `None`, and a failed Jack-key account refresh keeps the account's previous keys and retries on the next lookup or refresh (#2896).
 - Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
   repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
   `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves

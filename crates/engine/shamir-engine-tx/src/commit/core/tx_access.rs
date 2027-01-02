@@ -1,3 +1,4 @@
+use super::durability_access::wal_dir_for_repo;
 use super::repo_core::RepoCore;
 use crate::meta::recovery_marker;
 use crate::meta::repl::gate_provenance::with_follower_provenance as provenance_gate;
@@ -14,6 +15,8 @@ use shamir_storage::types::{AtomicBatch, Repo as _, Store};
 use shamir_tx::mvcc_store::{is_older_than_those_below, newest_versions_above, NewestVersions};
 use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::common::THasher;
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 /// How the store of a version log is named, before the name of the table.
@@ -94,11 +97,22 @@ impl RepoCore {
 
         // Pre-scan inflight V2 entries so the version floor covers
         // any commit_version stamped before its marker was
-        // persisted (CRIT-B). Best-effort: a WAL read error here
-        // falls back to the marker rather than blocking gate
-        // construction — recovery (which propagates errors) runs
-        // separately on the open path.
-        let inflight = self.inflight_commit_versions().await.unwrap_or_default();
+        // persisted (CRIT-B). A WAL that exists and cannot be read refuses
+        // the open with a typed retryable error instead of caching a floor
+        // below versions it may hold. A WAL that is not there yet (or whose
+        // path cannot be a directory) keeps the old contract: the marker is
+        // the floor and the init failure stays retryable at `commit_tx`.
+        let inflight = match self.inflight_commit_versions().await {
+            Ok(versions) => versions,
+            Err(e) if self.wal_dir_may_hold_entries().await => {
+                log::error!(
+                    "repository '{}' is not opened: its WAL cannot be read: {e}",
+                    self.name
+                );
+                return Err(e);
+            }
+            Err(_) => TFxSet::default(),
+        };
         let max_inflight = inflight.iter().copied().max().unwrap_or(0);
         let checkpoint = self.checkpoint_allocation_floor().await?;
         // A version under the index undo floor must never be issued again.
@@ -167,7 +181,31 @@ impl RepoCore {
         Ok(versions.into_iter().max().unwrap_or(0))
     }
 
+    /// Whether the WAL directory of this repository is there and may hold
+    /// entries. A path that is missing or is not a directory cannot; a path
+    /// that cannot be inspected is treated as present, so the error is kept.
+    async fn wal_dir_may_hold_entries(&self) -> bool {
+        let Some(dir) = &self.durability_handle.wal_dir else {
+            return false;
+        };
+        match tokio::fs::metadata(wal_dir_for_repo(dir)).await {
+            Ok(meta) => meta.is_dir(),
+            Err(io_err) => io_err.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     async fn inflight_commit_versions(&self) -> DbResult<TFxSet<u64>> {
+        #[cfg(any(test, feature = "test-util"))]
+        if self
+            .inflight_scan_failures
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected WAL inflight scan failure",
+            )));
+        }
         let wal = self.repo_wal().await?;
         let entries = wal.recover().await?;
         Ok(entries.iter().map(|e| e.commit_version).collect())
