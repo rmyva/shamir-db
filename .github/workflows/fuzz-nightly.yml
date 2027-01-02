@@ -19,6 +19,9 @@ on:
           - compile
           - grant
           - http_head
+          - jack_request
+          - named_reply
+          - named_request
           - numbers
           - push
           - record_view

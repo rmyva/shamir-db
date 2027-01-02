@@ -4,7 +4,6 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_query_named::server::{
     parse_with_draft, render, wanted_ids, Ids, NamedRequest, Names, Rendered, ReplyPlan,
@@ -147,11 +146,7 @@ impl RequestFlow {
     ) -> Result<Vec<u8>, JackDispatchError> {
         // The transport knows the key from memory; the store decides.
         let Some(holder) = self.keys.holder(&call.key_id) else {
-            if let Ok(now) = UnixNanos::try_now() {
-                let reason = "key_not_active";
-                self.sessions
-                    .audit_refused(&call.key_id, "", reason, call.peer, now.0);
-            }
+            self.keys.report_inactive(&call.key_id, call.peer);
             return Err(JackDispatchError::Forbidden);
         };
         let served = match self.sessions.admit(&call.key_id, &holder, call.peer) {

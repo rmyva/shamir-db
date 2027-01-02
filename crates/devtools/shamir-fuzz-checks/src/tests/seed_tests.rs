@@ -8,15 +8,19 @@ use std::thread::Builder;
 
 use crate::data::{numbers, record};
 use crate::decode::{grant, push, request, response, subscription_data};
-use crate::transport::{http_head, tcp_frame};
+use crate::named::{reply as named_reply, request as named_request};
+use crate::transport::{http_head, jack_request, tcp_frame};
 use crate::wasm::{admit, compile};
 
 /// Seed directory names: the fuzz target names.
-const TARGETS: [&str; 11] = [
+const TARGETS: [&str; 14] = [
     "admit_module",
     "compile",
     "grant",
     "http_head",
+    "jack_request",
+    "named_reply",
+    "named_request",
     "numbers",
     "push",
     "record_view",
@@ -94,6 +98,21 @@ fn tcp_frame_seeds() {
 #[test]
 fn http_head_seeds() {
     replay("http_head", http_head::check);
+}
+
+#[test]
+fn jack_request_seeds() {
+    replay("jack_request", jack_request::check);
+}
+
+#[test]
+fn named_reply_seeds() {
+    replay("named_reply", named_reply::check);
+}
+
+#[test]
+fn named_request_seeds() {
+    replay("named_request", named_request::check);
 }
 
 #[test]
