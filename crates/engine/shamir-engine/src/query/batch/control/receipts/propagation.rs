@@ -166,7 +166,7 @@ pub(in crate::query::batch) async fn execute_plan(
                 continue;
             }
             scope.charge_work(1)?;
-            let mut runner = QueryRunner {
+            let runner = QueryRunner {
                 resolver,
                 admin,
                 invoker,
@@ -181,8 +181,13 @@ pub(in crate::query::batch) async fn execute_plan(
             };
             let _guard = crate::query::batch::op_watchdog::register_op_watchdog(&alias_str);
             let started = std::time::Instant::now();
-            let outcome = on_heap(|| runner.run_with_wait(&alias_str, entry, &refs, wait)).await;
-            runner.observe_op(entry, started.elapsed(), outcome.as_ref().err());
+            let op_pinned = runner.pin_for_op(&alias_str, entry)?;
+            let mut op_runner = op_pinned
+                .as_deref()
+                .map(|pinned| runner.with_resolver(pinned))
+                .unwrap_or(runner);
+            let outcome = on_heap(|| op_runner.run_with_wait(&alias_str, entry, &refs, wait)).await;
+            op_runner.observe_op(entry, started.elapsed(), outcome.as_ref().err());
             let result = outcome?;
             if started.elapsed() > crate::query::batch::op_watchdog::watchdog_warn_threshold() {
                 log::warn!(

@@ -38,12 +38,25 @@ pub trait BatchResolver: TableResolver {
     /// for transactional batches.
     async fn resolve_repo(&self, repo_name: &str) -> DbResult<crate::tx::RepoCore>;
 
+    /// Return a resolver that pins `repo_name` to the repository instance
+    /// resolved now, so a transaction (or single temporal read) resolves both
+    /// its repository and its tables through that same instance.
+    /// Returns `None` when already pinned or when pinning is not needed.
+    fn pin_repo(&self, _repo_name: &str) -> DbResult<Option<Box<dyn BatchResolver>>> {
+        Ok(None)
+    }
+
     /// Test-only seam: called after a transactional batch opens its
     /// repository tx, with the opened transaction's id. Compiled out of
     /// production builds — tests enable the `test-util` feature to drive the
     /// rename-swap regressions.
     #[cfg(any(test, feature = "test-util"))]
     async fn transaction_opened(&self, _repo_name: &str, _tx_id: u64) {}
+
+    /// Test-only seam: called in a non-latest temporal read after the table
+    /// is resolved and before the repository is resolved for history drain.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn before_temporal_drain(&self, _repo_name: &str) {}
 
     /// A resolver whose every resolution — `resolve`, `resolve_repo` and the
     /// table arms alike — answers with the instance `repo_name` resolves to

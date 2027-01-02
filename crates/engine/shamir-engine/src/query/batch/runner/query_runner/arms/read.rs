@@ -21,7 +21,7 @@ use crate::query::batch::batch_execute::{
 };
 use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::runner::bound_value::resolve_bound_value;
-use crate::query::batch::{BatchError, BatchOp, QueryEntry};
+use crate::query::batch::{BatchError, BatchOp, BatchResolver, QueryEntry};
 use crate::query::filter::read_budget::ReadByteMeter;
 use crate::query::filter::{
     is_column_query_ref, resolve_query_ref_column, FilterContext, FilterValue,
@@ -510,6 +510,7 @@ impl<'a> QueryRunner<'a> {
     pub(in crate::query::batch::runner::query_runner) async fn run_read_arm(
         &mut self,
         arm: DataArm<'_>,
+        pinned: Option<&dyn BatchResolver>,
     ) -> Result<QueryResult, BatchError> {
         let DataArm {
             alias,
@@ -520,6 +521,7 @@ impl<'a> QueryRunner<'a> {
             ctx,
             ..
         } = arm;
+        let resolver = pinned.unwrap_or(self.resolver);
         let BatchOp::Read(query) = &entry.op else {
             unreachable!()
         };
@@ -541,7 +543,9 @@ impl<'a> QueryRunner<'a> {
         // reads are coherent regardless of drainer timing. `drain_all`
         // is idempotent / cheap when caught up; skipped for `Latest`.
         if !matches!(query.temporal, shamir_query_types::read::Temporal::Latest) {
-            if let Ok(repo) = self.resolver.resolve_repo(&table_ref.repo).await {
+            #[cfg(any(test, feature = "test-util"))]
+            resolver.before_temporal_drain(&table_ref.repo).await;
+            if let Ok(repo) = resolver.resolve_repo(&table_ref.repo).await {
                 if let Err(e) = repo
                     .drainer()
                     .drain_all_detached(
@@ -578,7 +582,7 @@ impl<'a> QueryRunner<'a> {
         // never legacy `IdBytes` — so this bridge forwards them
         // verbatim; aggregates and GROUP BY keep the
         // `ResultEncoding::Name` typed path.
-        let metrics = self.resolver.query_metrics(&table_ref.repo);
+        let metrics = resolver.query_metrics(&table_ref.repo);
         let meter =
             crate::query::batch::exec_scope::ScopeRowMeter::new(self.scope, metrics.as_deref());
         let ctx = ctx

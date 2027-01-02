@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use shamir_query_types::batch::tree_visitor::BatchTreeVisitor;
-use shamir_query_types::batch::{distinct_repos, BatchOp, ExecPolicy};
+use shamir_query_types::batch::{BatchOp, ExecPolicy};
 use shamir_tx::CancelHandle;
 use shamir_types::core::own_frame::on_heap;
 
@@ -128,7 +128,7 @@ impl ShamirDb {
         // The declared dictionaries are checked and pinned before anything
         // else runs: every later resolution stays on these instances.
         let pinned = PinnedRepos::bind(self.get_db(db_name).as_ref(), &request.scopes)?;
-        let mut names = NamePins::new(self, &actor, db_name, &pinned, request);
+        let names = NamePins::new(self, &actor, db_name, &pinned, request);
         let observe = |path: &ResourcePath, action: Action| names.capture(path, action);
         let auth = self
             .authorize_batch_observed(request, actor, db_name, &observe)
@@ -173,40 +173,7 @@ impl ShamirDb {
             message: format!("Database '{}' not found", db_name),
             code: Some("unknown_db".to_string()),
         })?;
-        // #2877: a transactional batch executes its root AND every nested
-        // body inside one tx, so each distinct repo they target is pinned to
-        // the instance resolved HERE, before any table lookup can observe a
-        // rename or name reuse. A nontransactional request keeps the live
-        // resolution path for its own ops (and their DDL semantics), but a
-        // nested own-tx body (`BatchOp::Batch` / `BatchOp::ForEach` with
-        // `transactional: true`) opens its OWN repository transaction — pin
-        // exactly the repos those bodies target. A missing name is refused,
-        // never silently deferred to a later live lookup.
-        let pinned = if request.transactional {
-            let pinned = pinned.extend_repos(&db, distinct_repos(&request.queries))?;
-            names.bind_repos(pinned.clone());
-            pinned
-        } else {
-            let mut tx_body_repos = Vec::new();
-            for visit in BatchTreeVisitor::new(&request.queries) {
-                match &visit.entry.op {
-                    BatchOp::ForEach(fe) if fe.batch.transactional => {
-                        tx_body_repos.extend(distinct_repos(&fe.batch.queries))
-                    }
-                    BatchOp::Batch(sub) if sub.batch.transactional => {
-                        tx_body_repos.extend(distinct_repos(&sub.batch.queries))
-                    }
-                    _ => {}
-                }
-            }
-            if tx_body_repos.is_empty() {
-                pinned
-            } else {
-                let pinned = pinned.extend_repos(&db, tx_body_repos)?;
-                names.bind_repos(pinned.clone());
-                pinned
-            }
-        };
+
         let resolver = DbTableResolver {
             db: db.clone(),
             validators: self.validators().clone(),

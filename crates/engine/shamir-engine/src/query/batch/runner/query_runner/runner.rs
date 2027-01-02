@@ -122,6 +122,56 @@ impl<'a> QueryRunner<'a> {
         }
     }
 
+    /// A copy of this runner that resolves and reports metrics through
+    /// `resolver` instead. The narrowed lifetime lets the resolver borrow a
+    /// per-op pin owned by the caller; tx state is never carried over.
+    pub(in crate::query::batch) fn with_resolver<'b>(
+        &self,
+        resolver: &'b dyn BatchResolver,
+    ) -> QueryRunner<'b>
+    where
+        'a: 'b,
+    {
+        QueryRunner {
+            resolver,
+            admin: self.admin,
+            invoker: self.invoker,
+            tx: None,
+            actor: self.actor.clone(),
+            db_name: self.db_name,
+            depth: self.depth,
+            params: self.params,
+            scope: self.scope,
+            producers: self.producers.clone(),
+            pending_shape: self.pending_shape,
+        }
+    }
+
+    /// Pin the repository for a non-latest temporal read so its table
+    /// resolution, history drain, and metrics all see the same instance.
+    pub(in crate::query::batch) fn pin_for_op(
+        &self,
+        alias: &str,
+        entry: &QueryEntry,
+    ) -> Result<Option<Box<dyn BatchResolver>>, BatchError> {
+        if !matches!(
+            &entry.op,
+            BatchOp::Read(q) if !matches!(q.temporal, shamir_query_types::read::Temporal::Latest)
+        ) {
+            return Ok(None);
+        }
+        let Some(table_ref) = entry.op.table_ref() else {
+            return Ok(None);
+        };
+        self.resolver
+            .pin_repo(&table_ref.repo)
+            .map_err(|error| BatchError::QueryError {
+                alias: alias.to_string(),
+                message: error.to_string(),
+                code: None,
+            })
+    }
+
     /// Query-metrics sinks of the repositories a request declares.
     pub(in crate::query::batch) fn batch_sinks<'r>(
         resolver: &dyn BatchResolver,
@@ -355,35 +405,55 @@ impl<'a> QueryRunner<'a> {
         };
         let resource = self.table_resource(table_ref);
 
-        let table = match self.resolver.resolve(table_ref).await {
-            Ok(table) => table,
-            Err(error) => {
-                // A READ whose table is absent answers the layer's ONE table
-                // refusal (never `code: None` + the raw engine text); a
-                // missing parent repository, or any non-read op, keeps
-                // today's shape. `resolve_repo` is the catalogue probe that
-                // tells the two apart without reading the error text.
-                if matches!(&entry.op, BatchOp::Read(_))
-                    && matches!(&error, DbError::NotFound(_))
-                    && self.resolver.resolve_repo(&table_ref.repo).await.is_ok()
-                {
-                    return Err(table_unavailable());
-                }
-                return Err(BatchError::QueryError {
+        // A nontransactional temporal read resolves its table and drains the
+        // repository's history through the same instance even if the name is
+        // renamed or reused in between. Pin the repository for this op only.
+        let temporal_pinned = if matches!(
+            &entry.op,
+            BatchOp::Read(q) if !matches!(q.temporal, shamir_query_types::read::Temporal::Latest)
+        ) {
+            self.resolver
+                .pin_repo(&table_ref.repo)
+                .map_err(|error| BatchError::QueryError {
                     alias: alias.to_string(),
                     message: error.to_string(),
                     code: None,
-                });
-            }
+                })?
+        } else {
+            None
         };
 
-        // The name was authorized before it resolved: a table that took it in
-        // between was authorized by nobody.
-        if !self.resolver.name_still_authorized(table_ref, &table) {
-            self.resolver
-                .authorize_moved_name(table_ref, &table)
-                .await?;
-        }
+        let (table, scalars) = {
+            let resolver: &dyn BatchResolver = temporal_pinned.as_deref().unwrap_or(self.resolver);
+            let table = match resolver.resolve(table_ref).await {
+                Ok(table) => table,
+                Err(error) => {
+                    // A READ whose table is absent answers the layer's ONE table
+                    // refusal (never `code: None` + the raw engine text); a
+                    // missing parent repository, or any non-read op, keeps
+                    // today's shape. `resolve_repo` is the catalogue probe that
+                    // tells the two apart without reading the error text.
+                    if matches!(&entry.op, BatchOp::Read(_))
+                        && matches!(&error, DbError::NotFound(_))
+                        && resolver.resolve_repo(&table_ref.repo).await.is_ok()
+                    {
+                        return Err(table_unavailable());
+                    }
+                    return Err(BatchError::QueryError {
+                        alias: alias.to_string(),
+                        message: error.to_string(),
+                        code: None,
+                    });
+                }
+            };
+
+            // The name was authorized before it resolved: a table that took it in
+            // between was authorized by nobody.
+            if !resolver.name_still_authorized(table_ref, &table) {
+                resolver.authorize_moved_name(table_ref, &table).await?;
+            }
+            (table, resolver.scalar_resolver())
+        };
 
         let interner =
             on_heap(|| table.interner().get())
@@ -396,7 +466,7 @@ impl<'a> QueryRunner<'a> {
 
         let mut ctx = FilterContext::new(interner, resolved_refs)
             .with_max_accumulator_bytes(self.scope.limits().max_result_size)
-            .with_scalars(self.resolver.scalar_resolver())
+            .with_scalars(scalars)
             .with_params(self.params)
             .with_producers(self.producers.clone());
         if let (BatchOp::Read(_), Some(tx)) = (&entry.op, self.tx.as_deref()) {
@@ -432,7 +502,9 @@ impl<'a> QueryRunner<'a> {
             wait,
         };
         match &entry.op {
-            BatchOp::Read(_) => on_heap(|| self.run_read_arm(arm)).await,
+            BatchOp::Read(_) => {
+                on_heap(|| self.run_read_arm(arm, temporal_pinned.as_deref())).await
+            }
             BatchOp::Insert(_) => on_heap(|| self.run_insert_arm(arm)).await,
             BatchOp::Update(_) => on_heap(|| self.run_update_arm(arm)).await,
             BatchOp::Delete(_) => on_heap(|| self.run_delete_arm(arm)).await,

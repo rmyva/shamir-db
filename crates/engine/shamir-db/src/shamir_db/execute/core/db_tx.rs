@@ -115,6 +115,19 @@ tokio::task_local! {
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static TX_BATCH_TX_ID: Arc<std::sync::atomic::AtomicU64>;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TX_TEMPORAL_DRAIN_PAUSE: (
+        Arc<TxCallPause>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
+}
+
+#[cfg(test)]
+tokio::task_local! {
     pub(crate) static TX_COMMIT_CALL_PAUSE: Arc<TxCallPause>;
 }
 

@@ -216,6 +216,14 @@ pub(in crate::query::batch) async fn execute_transactional_impl(
         });
     }
 
+    let pinned_resolver = resolver
+        .pin_repo(&repo_name)
+        .map_err(|e| BatchError::QueryError {
+            alias: String::new(),
+            message: format!("resolve_repo({}): {}", repo_name, e),
+            code: None,
+        })?;
+    let resolver = pinned_resolver.as_deref().unwrap_or(resolver);
     let repo = resolver
         .resolve_repo(&repo_name)
         .await
@@ -245,7 +253,7 @@ pub(in crate::query::batch) async fn execute_transactional_impl(
                 code: None,
             })?;
     #[cfg(any(test, feature = "test-util"))]
-    resolver.transaction_opened(&repo_name).await;
+    resolver.transaction_opened(&repo_name, tx.tx_id.0).await;
     tx.set_cancel_handle(scope.cancel_handle().cloned());
     // Thread the actor into the tx for commit-time provenance (R2).
     tx.set_actor(actor.clone());

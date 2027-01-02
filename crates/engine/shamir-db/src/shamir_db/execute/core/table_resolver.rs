@@ -67,9 +67,35 @@ impl TableResolver for DbTableResolver {
 
 #[async_trait::async_trait]
 impl BatchResolver for DbTableResolver {
+    fn pin_repo(&self, repo_name: &str) -> DbResult<Option<Box<dyn BatchResolver>>> {
+        if self.pinned.get(repo_name).is_some() {
+            return Ok(None);
+        }
+        let repo = self.db.get_repo(repo_name).ok_or_else(|| {
+            crate::DbError::NotFound(format!("Repository '{}' not found", repo_name))
+        })?;
+        let pinned = self.pinned.with_pinned_repo(repo_name, repo);
+        Ok(Some(Box::new(Self {
+            db: self.db.clone(),
+            validators: Arc::clone(&self.validators),
+            pinned: pinned.clone(),
+            names: self.names.with_repos(pinned),
+        })))
+    }
+
     #[cfg(test)]
-    async fn transaction_opened(&self, _repo_name: &str) {
+    async fn transaction_opened(&self, _repo_name: &str, tx_id: u64) {
+        if let Ok(id) = super::db_tx::TX_BATCH_TX_ID.try_with(Clone::clone) {
+            id.store(tx_id, std::sync::atomic::Ordering::Release);
+        }
         if let Ok(pause) = super::db_tx::TX_EXECUTE_PIN_PAUSE.try_with(Arc::clone) {
+            pause.park().await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn before_temporal_drain(&self, _repo_name: &str) {
+        if let Ok((pause, _)) = super::db_tx::TX_TEMPORAL_DRAIN_PAUSE.try_with(Clone::clone) {
             pause.park().await;
         }
     }
@@ -84,6 +110,13 @@ impl BatchResolver for DbTableResolver {
         let repo = self.pinned.resolve(&self.db, repo_name).ok_or_else(|| {
             crate::DbError::NotFound(format!("Repository '{}' not found", repo_name))
         })?;
+        #[cfg(test)]
+        if let Ok((_, observed)) = super::db_tx::TX_TEMPORAL_DRAIN_PAUSE.try_with(Clone::clone) {
+            observed.store(
+                Arc::as_ptr(repo.write_domain()) as usize,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         Ok(repo.core().clone())
     }
 

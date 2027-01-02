@@ -64,7 +64,10 @@ mod admin_replication;
 pub use db_execute::AdminExecOptions;
 pub use db_tx::TxExecOptions;
 #[cfg(test)]
-pub(crate) use db_tx::{TxCallPause, TX_COMMIT_CALL_PAUSE, TX_EXECUTE_PIN_PAUSE};
+pub(crate) use db_tx::{
+    TxCallPause, TX_BATCH_TX_ID, TX_COMMIT_CALL_PAUSE, TX_EXECUTE_PIN_PAUSE,
+    TX_TEMPORAL_DRAIN_PAUSE,
+};
 pub(in crate::shamir_db) use function_invoker::CALLER_POLICY;
 
 // R1c 2b-3a reorg: the three schema-migration handler files moved into the

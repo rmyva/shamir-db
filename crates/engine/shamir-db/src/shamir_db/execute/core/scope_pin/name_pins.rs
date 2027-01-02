@@ -3,6 +3,8 @@
 //! a table nobody authorized. Grants move with a rename, so the old name is
 //! left open and the new one carries them.
 
+use std::sync::Arc;
+
 use dashmap::DashMap;
 use shamir_collections::{TFxMap, THasher};
 
@@ -27,7 +29,7 @@ struct Inner {
     /// The batch runs DDL of its own, so a moved name may be its own doing.
     runs_ddl: bool,
     /// repo -> table -> pin
-    tables: DashMap<String, TFxMap<String, Pin>, THasher>,
+    tables: Arc<DashMap<String, TFxMap<String, Pin>, THasher>>,
 }
 
 impl Inner {
@@ -57,7 +59,7 @@ impl NamePins {
             db_name: db_name.to_string(),
             repos: repos.clone(),
             runs_ddl: request.queries.values().any(|entry| entry.op.is_admin()),
-            tables: DashMap::with_hasher_and_shard_amount(THasher::default(), 2),
+            tables: Arc::new(DashMap::with_hasher_and_shard_amount(THasher::default(), 2)),
         })))
     }
 
@@ -66,6 +68,22 @@ impl NamePins {
     pub(crate) fn bind_repos(&mut self, repos: PinnedRepos) {
         if let Some(inner) = self.0.as_mut() {
             inner.repos = repos;
+        }
+    }
+
+    /// A copy of these name pins that resolves live table names through
+    /// `repos` while sharing the name observations already captured.
+    pub(crate) fn with_repos(&self, repos: PinnedRepos) -> Self {
+        match &self.0 {
+            Some(inner) => Self(Some(Box::new(Inner {
+                shamir: inner.shamir.clone(),
+                actor: inner.actor.clone(),
+                db_name: inner.db_name.clone(),
+                repos,
+                runs_ddl: inner.runs_ddl,
+                tables: Arc::clone(&inner.tables),
+            }))),
+            None => Self(None),
         }
     }
 

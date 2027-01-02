@@ -3,9 +3,13 @@
 //! the ORIGINAL store binding and must not commit into a re-created repo.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::batch::Isolation;
+use shamir_query_builder::ddl;
 use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::query::Query;
@@ -18,7 +22,10 @@ use crate::access::Actor;
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::engine::table::TableConfig;
 use crate::shamir_db::dict_scope::{field_scope, RepoScope};
-use crate::shamir_db::execute::{TxCallPause, TX_COMMIT_CALL_PAUSE, TX_EXECUTE_PIN_PAUSE};
+use crate::shamir_db::execute::{
+    TxCallPause, TX_BATCH_TX_ID, TX_COMMIT_CALL_PAUSE, TX_EXECUTE_PIN_PAUSE,
+    TX_TEMPORAL_DRAIN_PAUSE,
+};
 use crate::ShamirDb;
 
 const AWAIT_CAP: Duration = Duration::from_secs(10);
@@ -90,6 +97,398 @@ fn update_batch(
         )
         .unwrap();
     batch.try_build().expect("update")
+}
+
+#[tokio::test]
+async fn transactional_batch_pins_root_repo_after_begin_before_table_lookup() {
+    transactional_repo_swap_case("pessimistic", false).await;
+    transactional_repo_swap_case("snapshot", false).await;
+}
+
+#[tokio::test]
+async fn for_each_own_tx_body_pins_body_repo_before_table_lookup() {
+    transactional_repo_swap_case("pessimistic", true).await;
+    transactional_repo_swap_case("snapshot", true).await;
+}
+
+async fn transactional_repo_swap_case(isolation: &str, wrap_for_each: bool) {
+    let home = fixture().await;
+    let origin = seed(&home, "main", "origin").await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add replacement repo");
+    seed(&home, "other", "replacement").await;
+    let (bump_tx, bump_guard, _) = home
+        .tx_begin("app", "other", "pessimistic")
+        .await
+        .expect("begin bump tx on replacement");
+    drop(bump_tx);
+    drop(bump_guard);
+
+    let mut tx_body = Batch::new();
+    if wrap_for_each {
+        tx_body.transactional();
+        if isolation == "pessimistic" {
+            tx_body.isolation(Isolation::Pessimistic);
+        } else {
+            tx_body.isolation(Isolation::Snapshot);
+        }
+    }
+    tx_body
+        .try_query("q", Query::with_repo("main", "rows"))
+        .expect("query");
+    let tx_body = tx_body.try_build().expect("tx body");
+
+    let request = if wrap_for_each {
+        let mut outer = Batch::new();
+        outer.for_each("loop", vec![1_i64], 0, tx_body);
+        let request = outer.try_build().expect("request");
+        assert!(request.scopes.is_empty());
+        assert!(!request.transactional);
+        request
+    } else {
+        let mut request = Batch::new();
+        request.transactional();
+        if isolation == "pessimistic" {
+            request.isolation(Isolation::Pessimistic);
+        } else {
+            request.isolation(Isolation::Snapshot);
+        }
+        request
+            .try_query("q", Query::with_repo("main", "rows"))
+            .expect("query");
+        request.sub_batch_no_bind("sub", tx_body);
+        let request = request.try_build().expect("request");
+        assert!(request.scopes.is_empty());
+        assert!(request.transactional);
+        request
+    };
+
+    let pause = TxCallPause::armed();
+    let signal = pause.clone();
+    let batch_tx_id = Arc::new(AtomicU64::new(0));
+    let id_slot = Arc::clone(&batch_tx_id);
+    let run_home = home.clone();
+    let task = tokio::spawn(TX_BATCH_TX_ID.scope(
+        id_slot,
+        TX_EXECUTE_PIN_PAUSE.scope(
+            signal,
+            async move { run_home.execute("app", &request).await },
+        ),
+    ));
+    pause.reached().await;
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename original");
+    home.rename_repo_as("app", "other", "main", Actor::System)
+        .await
+        .expect("swap replacement into main");
+    pause.release();
+
+    let response = task.await.expect("batch task").expect("pinned transaction");
+    let origin_tx_id = batch_tx_id.load(Ordering::Acquire);
+    assert!(origin_tx_id > 0);
+    if wrap_for_each {
+        let Some(QueryResultValue::Loop(iterations)) = response.results[&OpSlot(0)].value.as_ref()
+        else {
+            panic!("expected typed loop iterations");
+        };
+        assert_eq!(iterations.len(), 1);
+        let rows = &iterations[0][&OpSlot(0)].records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            marker_str(&rows[0], origin.resolver.as_ref()),
+            Some("origin")
+        );
+    } else {
+        let rows = &response.results[&OpSlot(0)].records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            marker_str(&rows[0], origin.resolver.as_ref()),
+            Some("origin")
+        );
+        let Some(QueryResultValue::SubBatch(nested_map)) =
+            response.results[&OpSlot(1)].value.as_ref()
+        else {
+            panic!("expected typed sub-batch value");
+        };
+        assert_eq!(nested_map.len(), 1);
+        let inner_rows = &nested_map.values().next().expect("inner read").records;
+        assert_eq!(inner_rows.len(), 1);
+        assert_eq!(
+            marker_str(&inner_rows[0], origin.resolver.as_ref()),
+            Some("origin")
+        );
+    }
+    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
+    assert_eq!(markers(&home, "renamed").await, vec!["origin"]);
+
+    let (mut young, young_guard, young_scope) = {
+        let scope = field_scope(&home, "app", "main", &["marker"]).await;
+        let (tx, guard, _) = home
+            .tx_begin("app", "main", "pessimistic")
+            .await
+            .expect("begin competing tx");
+        (tx, guard, scope)
+    };
+    assert!(young.tx_id.0 > origin_tx_id);
+    let request = update_batch("main", &young_scope, "replacement", "replacement-updated");
+    home.tx_execute("app", &request, &mut young)
+        .await
+        .expect("replacement update");
+    home.tx_commit("app", "main", young)
+        .await
+        .expect("competing commit");
+    drop(young_guard);
+    assert_eq!(markers(&home, "main").await, vec!["replacement-updated"]);
+}
+
+#[tokio::test]
+async fn transactional_scoped_update_commits_into_declared_repo() {
+    scoped_update_swap_case("pessimistic").await;
+    scoped_update_swap_case("snapshot").await;
+}
+
+async fn scoped_update_swap_case(isolation: &str) {
+    let home = fixture().await;
+    let scope = seed(&home, "main", "origin").await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add replacement repo");
+    seed(&home, "other", "replacement").await;
+    let (bump_tx, bump_guard, _) = home
+        .tx_begin("app", "other", "pessimistic")
+        .await
+        .expect("begin bump tx on replacement");
+    drop(bump_tx);
+    drop(bump_guard);
+
+    let mut request = Batch::new();
+    request.transactional();
+    if isolation == "pessimistic" {
+        request.isolation(Isolation::Pessimistic);
+    } else {
+        request.isolation(Isolation::Snapshot);
+    }
+    request.scopes([scope.scope.clone()]);
+    request
+        .try_update(
+            "upd",
+            Update::with_repo("main", "rows")
+                .scoped(Rc::clone(&scope.resolver))
+                .where_(eq(scope.resolver.as_ref(), "marker", "origin").unwrap())
+                .set(doc().set("marker", "changed").unwrap())
+                .returning(UpdateReturnMode::Changed),
+        )
+        .expect("scoped update");
+    let request = request.try_build().expect("request");
+    assert!(!request.scopes.is_empty(), "control must be scoped");
+
+    let pause = TxCallPause::armed();
+    let signal = pause.clone();
+    let batch_tx_id = Arc::new(AtomicU64::new(0));
+    let id_slot = Arc::clone(&batch_tx_id);
+    let run_home = home.clone();
+    let task = tokio::spawn(TX_BATCH_TX_ID.scope(
+        id_slot,
+        TX_EXECUTE_PIN_PAUSE.scope(
+            signal,
+            async move { run_home.execute("app", &request).await },
+        ),
+    ));
+    pause.reached().await;
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename original");
+    home.rename_repo_as("app", "other", "main", Actor::System)
+        .await
+        .expect("swap replacement into main");
+    pause.release();
+
+    task.await.expect("batch task").expect("scoped update");
+    let origin_tx_id = batch_tx_id.load(Ordering::Acquire);
+    assert!(origin_tx_id > 0);
+    assert_eq!(markers(&home, "renamed").await, vec!["changed"]);
+    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
+
+    let (mut young, young_guard, young_scope) = {
+        let scope = field_scope(&home, "app", "main", &["marker"]).await;
+        let (tx, guard, _) = home
+            .tx_begin("app", "main", "pessimistic")
+            .await
+            .expect("begin competing tx");
+        (tx, guard, scope)
+    };
+    assert!(young.tx_id.0 > origin_tx_id);
+    let request = update_batch("main", &young_scope, "replacement", "replacement-updated");
+    home.tx_execute("app", &request, &mut young)
+        .await
+        .expect("replacement update");
+    home.tx_commit("app", "main", young)
+        .await
+        .expect("competing commit");
+    drop(young_guard);
+    assert_eq!(markers(&home, "main").await, vec!["replacement-updated"]);
+}
+
+#[tokio::test]
+async fn nontransactional_create_repo_then_transactional_child_succeeds() {
+    let home = fixture().await;
+    let mut tx_child = Batch::new();
+    tx_child.transactional();
+    tx_child
+        .try_query("q", Query::with_repo("fresh", "rows"))
+        .expect("child query");
+    let tx_child = tx_child.try_build().expect("tx child");
+
+    let mut parent = Batch::new();
+    parent.create_repo("mk", ddl::create_repo("fresh").tables(["rows"]).build());
+    parent.sub_batch_no_bind("tx", tx_child);
+    let request = parent.try_build().expect("parent request");
+
+    let response = home
+        .execute("app", &request)
+        .await
+        .expect("create repo then transactional child must succeed");
+    let Some(QueryResultValue::SubBatch(nested_map)) = response.results[&OpSlot(1)].value.as_ref()
+    else {
+        panic!("expected typed sub-batch value");
+    };
+    assert_eq!(nested_map.len(), 1);
+    assert!(nested_map
+        .values()
+        .next()
+        .expect("child")
+        .records
+        .is_empty());
+}
+
+#[tokio::test]
+async fn nontransactional_sibling_after_own_tx_for_each_uses_live_repo() {
+    let home = fixture().await;
+    let origin = seed(&home, "main", "origin").await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add replacement repo");
+    let replacement = seed(&home, "other", "replacement").await;
+
+    let mut tx_body = Batch::new();
+    tx_body.transactional();
+    tx_body
+        .try_query("q", Query::with_repo("main", "rows"))
+        .expect("body query");
+    let tx_body = tx_body.try_build().expect("tx body");
+
+    let mut parent = Batch::new();
+    parent.for_each("loop", vec![1_i64], 0, tx_body);
+    parent
+        .try_query("after", Query::with_repo("main", "rows"))
+        .expect("sibling query");
+    let request = parent.try_build().expect("parent request");
+    assert!(request.scopes.is_empty());
+    assert!(!request.transactional);
+
+    let pause = TxCallPause::armed();
+    let signal = pause.clone();
+    let run_home = home.clone();
+    let task = tokio::spawn(TX_EXECUTE_PIN_PAUSE.scope(signal, async move {
+        run_home.execute("app", &request).await
+    }));
+    pause.reached().await;
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename original");
+    home.rename_repo_as("app", "other", "main", Actor::System)
+        .await
+        .expect("swap replacement into main");
+    pause.release();
+
+    let response = task.await.expect("batch task").expect("parent batch");
+    let Some(QueryResultValue::Loop(iterations)) = response.results[&OpSlot(0)].value.as_ref()
+    else {
+        panic!("expected typed loop iterations");
+    };
+    assert_eq!(iterations.len(), 1);
+    let loop_rows = &iterations[0][&OpSlot(0)].records;
+    assert_eq!(loop_rows.len(), 1);
+    assert_eq!(
+        marker_str(&loop_rows[0], origin.resolver.as_ref()),
+        Some("origin")
+    );
+    let sibling_rows = &response.results[&OpSlot(1)].records;
+    assert_eq!(sibling_rows.len(), 1);
+    assert_eq!(
+        marker_str(&sibling_rows[0], replacement.resolver.as_ref()),
+        Some("replacement")
+    );
+}
+
+#[tokio::test]
+async fn nontransactional_temporal_read_drains_same_repo_as_table() {
+    let home = fixture().await;
+    let origin = seed(&home, "main", "origin").await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add replacement repo");
+    seed(&home, "other", "replacement").await;
+    let origin_ptr = Arc::as_ptr(
+        home.get_db("app")
+            .expect("db")
+            .get_repo("main")
+            .expect("main")
+            .write_domain(),
+    ) as usize;
+
+    let mut request = Batch::new();
+    request
+        .try_query("q", Query::with_repo("main", "rows").as_of_version(1))
+        .expect("temporal query");
+    let request = request.try_build().expect("request");
+    assert!(request.scopes.is_empty());
+    assert!(!request.transactional);
+
+    let pause = TxCallPause::armed();
+    let signal = pause.clone();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let drain_state = (signal, Arc::clone(&observed));
+    let run_home = home.clone();
+    let task = tokio::spawn(TX_TEMPORAL_DRAIN_PAUSE.scope(drain_state, async move {
+        run_home.execute("app", &request).await
+    }));
+    pause.reached().await;
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename original");
+    home.rename_repo_as("app", "other", "main", Actor::System)
+        .await
+        .expect("swap replacement into main");
+    pause.release();
+
+    let response = task.await.expect("temporal task").expect("temporal read");
+    assert_eq!(observed.load(Ordering::Acquire), origin_ptr);
+    let rows = &response.results[&OpSlot(0)].records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        marker_str(&rows[0], origin.resolver.as_ref()),
+        Some("origin")
+    );
+    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
 }
 
 async fn markers(home: &ShamirDb, repo: &str) -> Vec<String> {
@@ -411,225 +810,6 @@ async fn dropped_unpolled_commit_releases_locks_with_and_without_rename() {
 async fn dropped_polled_commit_releases_locks_with_and_without_rename() {
     dropped_commit_case(false, true).await;
     dropped_commit_case(true, true).await;
-}
-
-#[tokio::test]
-async fn transactional_batch_pins_root_repo_after_begin_before_table_lookup() {
-    transactional_repo_swap_case("pessimistic", false).await;
-    transactional_repo_swap_case("snapshot", false).await;
-}
-
-/// Own-tx `for_each` body inside a NONtransactional parent: the body opens
-/// its OWN repository transaction, so its repos must be pinned before any
-/// table lookup too.
-#[tokio::test]
-async fn for_each_own_tx_body_pins_body_repo_before_table_lookup() {
-    transactional_repo_swap_case("pessimistic", true).await;
-    transactional_repo_swap_case("snapshot", true).await;
-}
-
-/// #2877 regression: transactional reads carry NO scopes (unscoped textual
-/// writes are refused anyway and scoped reads carry their own pin), so every
-/// `main` reference — root or nested — must resolve through the instance
-/// pinned before any table lookup. A rename plus name reuse while the tx is
-/// open must not divert it to the replacement repository.
-async fn transactional_repo_swap_case(isolation: &str, wrap_for_each: bool) {
-    let home = fixture().await;
-    let origin = seed(&home, "main", "origin").await;
-    home.add_repo(
-        "app",
-        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
-    )
-    .await
-    .expect("add replacement repo");
-    seed(&home, "other", "replacement").await;
-    // #2868 pattern: bump the replacement repo's tx id before the swap so the
-    // post-swap competing tx can assert a strictly higher id — no timers.
-    let (bump_tx, bump_guard, _) = home
-        .tx_begin("app", "other", "pessimistic")
-        .await
-        .expect("begin bump tx on replacement");
-    let bump_tx_id = bump_tx.tx_id.0;
-    drop(bump_tx);
-    drop(bump_guard);
-
-    // The body under test: one unscoped read of `main`. Transactional only
-    // when it is NOT nested: a transactional body inside an outer
-    // transaction is refused (`nested_tx_not_supported`).
-    let mut tx_body = Batch::new();
-    if wrap_for_each {
-        tx_body.transactional();
-        if isolation == "pessimistic" {
-            tx_body.isolation(shamir_query_builder::batch::Isolation::Pessimistic);
-        }
-    }
-    tx_body
-        .try_query("q", Query::with_repo("main", "rows"))
-        .expect("query");
-    let tx_body = tx_body.try_build().expect("tx body");
-
-    let request = if wrap_for_each {
-        // Own-tx loop body inside a NONtransactional parent.
-        let mut outer = Batch::new();
-        outer.for_each("loop", vec![1_i64], 0, tx_body);
-        let request = outer.try_build().expect("request");
-        assert!(
-            request.scopes.is_empty(),
-            "this regression must read unscoped"
-        );
-        assert!(
-            !request.transactional,
-            "the parent must be nontransactional: the body owns its tx"
-        );
-        request
-    } else {
-        let mut request = Batch::new();
-        request.transactional();
-        if isolation == "pessimistic" {
-            request.isolation(shamir_query_builder::batch::Isolation::Pessimistic);
-        }
-        request
-            .try_query("q", Query::with_repo("main", "rows"))
-            .expect("query");
-        request.sub_batch_no_bind("sub", tx_body);
-        let request = request.try_build().expect("request");
-        assert!(
-            request.scopes.is_empty(),
-            "this regression must read unscoped"
-        );
-        assert!(request.transactional);
-        request
-    };
-
-    let pause = TxCallPause::armed();
-    let signal = pause.clone();
-    let run_home = home.clone();
-    let task = tokio::spawn(TX_EXECUTE_PIN_PAUSE.scope(signal, async move {
-        run_home.execute("app", &request).await
-    }));
-    pause.reached().await;
-
-    home.rename_repo_as("app", "main", "renamed", Actor::System)
-        .await
-        .expect("rename original");
-    home.rename_repo_as("app", "other", "main", Actor::System)
-        .await
-        .expect("swap replacement into main");
-    pause.release();
-
-    let response = task.await.expect("batch task").expect("pinned transaction");
-    if wrap_for_each {
-        let Some(QueryResultValue::Loop(iterations)) = response.results[&OpSlot(0)].value.as_ref()
-        else {
-            panic!("expected typed loop iterations");
-        };
-        assert_eq!(iterations.len(), 1);
-        let rows = &iterations[0][&OpSlot(0)].records;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            marker_str(&rows[0], origin.resolver.as_ref()),
-            Some("origin"),
-            "own-tx body read must use the pinned origin instance"
-        );
-    } else {
-        let rows = &response.results[&OpSlot(0)].records;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            marker_str(&rows[0], origin.resolver.as_ref()),
-            Some("origin"),
-            "root read must use the pinned origin instance"
-        );
-        let Some(QueryResultValue::SubBatch(nested_map)) =
-            response.results[&OpSlot(1)].value.as_ref()
-        else {
-            panic!("expected typed sub-batch value");
-        };
-        assert_eq!(nested_map.len(), 1);
-        let inner_rows = &nested_map.values().next().expect("inner read").records;
-        assert_eq!(inner_rows.len(), 1);
-        assert_eq!(
-            marker_str(&inner_rows[0], origin.resolver.as_ref()),
-            Some("origin"),
-            "nested body read must use the pinned origin instance too"
-        );
-    }
-    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
-    assert_eq!(markers(&home, "renamed").await, vec!["origin"]);
-
-    // Direct younger tx (no timer): the competing pessimistic tx on the
-    // re-used name runs against the replacement, strictly after the bump.
-    let (mut young, young_guard, young_scope) = {
-        let scope = field_scope(&home, "app", "main", &["marker"]).await;
-        let (tx, guard, _) = home
-            .tx_begin("app", "main", "pessimistic")
-            .await
-            .expect("begin competing tx");
-        (tx, guard, scope)
-    };
-    assert!(young.tx_id.0 > bump_tx_id);
-    let request = update_batch("main", &young_scope, "replacement", "replacement-updated");
-    home.tx_execute("app", &request, &mut young)
-        .await
-        .expect("replacement update");
-    home.tx_commit("app", "main", young)
-        .await
-        .expect("competing commit");
-    drop(young_guard);
-    assert_eq!(markers(&home, "main").await, vec!["replacement-updated"]);
-}
-
-/// Control: a scoped (declared-scope) transactional update keeps working —
-/// its scope carries the repository pin, so even a rename plus name reuse
-/// while the tx is open cannot divert the write: it lands in the declared
-/// repository (renamed) and the re-used name stays untouched.
-#[tokio::test]
-async fn transactional_scoped_update_commits_into_declared_repo() {
-    let home = fixture().await;
-    let scope = seed(&home, "main", "origin").await;
-    home.add_repo(
-        "app",
-        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
-    )
-    .await
-    .expect("add replacement repo");
-    seed(&home, "other", "replacement").await;
-
-    let mut request = Batch::new();
-    request.transactional();
-    request.isolation(shamir_query_builder::batch::Isolation::Pessimistic);
-    request.scopes([scope.scope.clone()]);
-    request
-        .try_update(
-            "upd",
-            Update::with_repo("main", "rows")
-                .scoped(Rc::clone(&scope.resolver))
-                .where_(eq(scope.resolver.as_ref(), "marker", "origin").unwrap())
-                .set(doc().set("marker", "changed").unwrap())
-                .returning(UpdateReturnMode::Changed),
-        )
-        .expect("scoped update");
-    let request = request.try_build().expect("request");
-    assert!(!request.scopes.is_empty(), "control must be scoped");
-
-    let pause = TxCallPause::armed();
-    let signal = pause.clone();
-    let run_home = home.clone();
-    let task = tokio::spawn(TX_EXECUTE_PIN_PAUSE.scope(signal, async move {
-        run_home.execute("app", &request).await
-    }));
-    pause.reached().await;
-
-    home.rename_repo_as("app", "main", "renamed", Actor::System)
-        .await
-        .expect("rename original");
-    home.rename_repo_as("app", "other", "main", Actor::System)
-        .await
-        .expect("swap replacement into main");
-    pause.release();
-
-    task.await.expect("batch task").expect("scoped update");
-    assert_eq!(markers(&home, "renamed").await, vec!["changed"]);
-    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
 }
 
 #[tokio::test]
