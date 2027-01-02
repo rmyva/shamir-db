@@ -1482,6 +1482,9 @@ mcp-jack has not been audited independently, and its listener is experimental
 and off by default. This package does not depend on `mcp-jack`: install it
 beside this one.
 
+JACK session openings are limited to a fixed one-second window: 2 per second
+per key and 50 per second per subnet.
+
 ```ts
 import { readFileSync } from 'node:fs';
 import { ClientUserKey, client as jack } from 'mcp-jack';
@@ -1521,20 +1524,36 @@ const transfer = toNamedRequest(
     .transactional(),
   { db: 'my_app' },
 );
+const maxExecutionTimeSecs = 60; // use security.query_limits.max_execution_time_secs on the server
+const wait = (seconds: number) => new Promise((resolve) => setTimeout(resolve, seconds * 1_000));
+
+let unknown = false;
 for (let attempt = 1; ; attempt += 1) {
   try {
     await ask(transfer);
     break;
   } catch (error) {
-    if (!(error instanceof ShamirDbError)) throw error; // no answer: the outcome is unknown, see below
-    if (error.outcome === 'applied') break;
-    if (error.outcome === 'unknown') {
-      await compareBothAccounts(); // read them, then send only what is missing
-      break;
+    if (error instanceof ShamirDbError) {
+      if (error.outcome === 'applied') break;
+      if (error.outcome === 'unknown') {
+        unknown = true;
+        break;
+      }
+      // A verified signed not_applied refusal proves nothing ran.
+      if (!error.retryable || attempt === 5) throw error; // correct what `error.code` names
+      await wait(Math.ceil((100 * 2 ** attempt) / 1_000));
+      continue;
     }
-    if (!error.retryable || attempt === 5) throw error; // correct what `error.code` names
-    await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
+    // Any unsigned answer/transport exception after sending a write is unknown,
+    // including HTTP 503. Do not read or repeat immediately.
+    unknown = true;
+    break;
   }
+}
+if (unknown) {
+  // After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance + 30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit).
+  await wait(30 + 30 + maxExecutionTimeSecs + 30);
+  await compareBothAccounts(); // read affected data, then send only what is missing
 }
 ```
 
@@ -1551,16 +1570,21 @@ what the request was.
 
 | `error.outcome` | What it left | What the program does next |
 |---|---|---|
-| `not_applied` | nothing | If `retryable` is `true`, send the same request again after a pause. Otherwise correct what `code` and `faults` name first. |
+| `not_applied` | nothing | A verified signed answer proves the write did not apply. Retry the same request only when `retryable` is `true`; otherwise correct what `code` and `faults` name first. |
 | `applied` | all of it; only a later step failed, such as showing the answer | Go on as after a success. Never send it again. |
-| `unknown` | nothing, a part or all of it | Read what the request was to change, and send only what is missing. |
+| `unknown` | nothing, a part or all of it | After any unsigned answer to a write, including HTTP 503, do not read or repeat immediately. After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance + 30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit). Then read changed data and send only what is missing. Prefer a safe idempotent write or `expected_version` where possible. |
 
 - `error.faults` has the refused fields by name (`fields`), `error.reply` the
   whole answer: `fault`, `details`, and `request_id`, the number to look for in
   the audit log. A commit that did not happen has `error.transaction`.
 - An exception of `callTool` is no answer. After a `DestinationRefusedError`
-  nothing was sent. After any other one a write may have run: treat it as
-  `unknown`.
+  nothing was sent. After any other one a write may have run: it is `unknown`.
+  Every unsigned answer after a write, including HTTP 503, has the same meaning;
+  its status and body do not prove that nothing ran. After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance +
+  30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit).
+  Then reconcile the changed data and send only what is missing. Prefer a safe idempotent write or `expected_version`.
+  A verified signed `not_applied` is distinct and proves no change; retry it only
+  when `retryable` is `true`.
 - A `NamedFormError` of `fromNamedReply` means that the answer cannot be read;
   the request has run. `isOutcomeUnknown(error)` is `true` for it, as for a
   refusal with the outcome `unknown`.

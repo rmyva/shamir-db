@@ -73,9 +73,9 @@ use super::offline::{
 use super::online::manifest::{BackupKind, ManifestV2};
 use super::snapshot_lease;
 use crate::format_stamp::{restore_snapshot_gate, EpochPolicy};
-use crate::user_directory::FjallUserDirectory;
 
 use classify::{classify_snapshot_kind, SnapshotKind};
+use staged_listing::{cleanup_staged_temp_dir, open_and_invalidate_users, sync_restore_directory};
 
 mod catalogue;
 mod classify;
@@ -896,51 +896,6 @@ pub async fn consume_restore_marker(data_dir: &Path, db: &ShamirDb) -> Result<()
         .await
         .map_err(|e| std::io::Error::other(format!("restore directory sync task: {e}")))??;
     Ok(())
-}
-
-#[cfg(unix)]
-fn sync_restore_directory(dir: &Path) -> std::io::Result<()> {
-    fs::File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_restore_directory(_dir: &Path) -> std::io::Result<()> {
-    // File contents are explicitly synced. The existing non-Unix rename
-    // helper is NOT evidence of directory-entry durability on power loss.
-    tracing::warn!("restore: directory-entry power-loss durability unverified on this platform");
-    Ok(())
-}
-
-/// Step 4 body: open the staged copy's `users` store, invalidate every
-/// session issued before the restore and quarantine every credential, so a key
-/// or password revoked after the snapshot cannot come back with it. The
-/// operator releases accounts one by one (`release-quarantine`). Returns both
-/// counts: sessions invalidated, accounts quarantined. A snapshot without a
-/// `users` store gets an empty one: the restored server needs it to open.
-fn open_and_invalidate_users(temp: &Path, now_ns: u64) -> Result<(usize, usize), RestoreError> {
-    let users = FjallUserDirectory::open(temp.join("users"))?;
-    let invalidated = users.invalidate_all_tickets(now_ns)?;
-    let quarantined = users.quarantine_all_credentials("restore", now_ns)?;
-    drop(users); // release fjall's lock before the swap renames this tree
-    Ok((invalidated, quarantined))
-}
-
-/// N-6: best-effort removal of the staged `*.restore_tmp_*` directory after
-/// a step-3 (copy) or step-4 (invalidate) failure — those error messages
-/// give the operator no reference to `temp_dir` at all, so an orphaned copy
-/// left behind would just be disk-space debt with no discoverable pointer
-/// to it. Deliberately NOT used on the step-5 (swap) failure paths, where
-/// `temp_dir` must survive exactly as documented in `RestoreError`'s
-/// messages. A cleanup failure is logged, never propagated — it must not
-/// mask the original error that triggered this cleanup attempt.
-fn cleanup_staged_temp_dir(temp_dir: &Path) {
-    if let Err(e) = fs::remove_dir_all(temp_dir) {
-        tracing::warn!(
-            temp_dir = %temp_dir.display(),
-            error = %e,
-            "restore: failed to clean up staged temp dir after an earlier failure"
-        );
-    }
 }
 
 /// Fsync the directory at `dir` so a rename's (or, since F-19/#812, a plain

@@ -16,4 +16,6 @@ pub use cursor::{
     walk_raw_body, walk_raw_request_body, RawCursorError, MAX_RAW_WIRE_DEPTH, MAX_REQUEST_VALUES,
 };
 pub(in crate::wire::preflight) use filter_value::walk_filter_value;
+#[cfg(test)]
+pub(in crate::wire::preflight) use storage::{reset_seen_linear_scans, seen_linear_scans};
 pub(crate) use storage::{walk_storage_value, walk_template_storage_value};

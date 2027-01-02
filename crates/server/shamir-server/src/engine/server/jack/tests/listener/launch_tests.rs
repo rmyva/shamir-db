@@ -3,8 +3,12 @@
 use std::future::Future;
 use std::net::TcpListener;
 
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
 use crate::config::Config;
 use crate::db_handler::NodeMode;
+use crate::engine::server::jack::serve_after_metrics_ready;
 use crate::server::boot_error::BootError;
 use crate::server::{BootstrapMode, ServerHandle, ServerLauncher};
 use crate::server_meta::ServerMetaStore;
@@ -95,6 +99,61 @@ fn a_disabled_listener_leaves_no_trace_and_can_be_enabled_later() {
         stop(handle).await;
         assert!(root.try_ask(r#"{"op": "ping"}"#).await.is_err());
     });
+}
+
+/// Poll the production readiness gate itself: serving stays dormant until
+/// readiness, while shutdown and channel closure settle without serving.
+#[tokio::test]
+async fn metrics_readiness_gate_waits_and_never_serves_after_cancel_or_close() {
+    let (ready_tx, ready_rx) = watch::channel(false);
+    let (served_tx, mut served_rx) = oneshot::channel();
+    let mut gated = Box::pin(serve_after_metrics_ready(
+        Some(ready_rx),
+        CancellationToken::new(),
+        move || async move {
+            let _ = served_tx.send(());
+        },
+    ));
+
+    assert!(futures_util::poll!(gated.as_mut()).is_pending());
+    assert!(matches!(
+        served_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    ready_tx
+        .send(true)
+        .expect("readiness receiver remains open");
+    assert!(futures_util::poll!(gated.as_mut()).is_ready());
+    served_rx.await.expect("ready gate invoked serve");
+
+    let (cancel_ready_tx, cancel_ready_rx) = watch::channel(false);
+    let (cancelled_serve_tx, cancelled_serve_rx) = oneshot::channel();
+    let shutdown = CancellationToken::new();
+    let mut cancelled = Box::pin(serve_after_metrics_ready(
+        Some(cancel_ready_rx),
+        shutdown.clone(),
+        move || async move {
+            let _ = cancelled_serve_tx.send(());
+        },
+    ));
+    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+    shutdown.cancel();
+    assert!(futures_util::poll!(cancelled.as_mut()).is_ready());
+    assert!(cancelled_serve_rx.await.is_err());
+    drop(cancel_ready_tx);
+
+    let (closed_ready_tx, closed_ready_rx) = watch::channel(false);
+    drop(closed_ready_tx);
+    let (closed_serve_tx, closed_serve_rx) = oneshot::channel();
+    let mut closed = Box::pin(serve_after_metrics_ready(
+        Some(closed_ready_rx),
+        CancellationToken::new(),
+        move || async move {
+            let _ = closed_serve_tx.send(());
+        },
+    ));
+    assert!(futures_util::poll!(closed.as_mut()).is_ready());
+    assert!(closed_serve_rx.await.is_err());
 }
 
 /// The operator asked for the listener, so a server without it is no success.

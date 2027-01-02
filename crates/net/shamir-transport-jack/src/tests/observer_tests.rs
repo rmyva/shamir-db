@@ -77,7 +77,6 @@ async fn refusals_from_the_head_do_not_wait_for_the_body() {
     limits.max_body_bytes = 32;
     let server = start_server([61; 32], limits, JackEncryption::Required, None, None).await;
     let known = unproven_auth(&*server.signer);
-    let unknown = auth_line(&encode_b64url(&[9; 32]), wall_seconds());
     let old = auth_line(server.signer.kid(), wall_seconds() - 90);
     let refused = JackServerEvent::AuthenticationRefused;
     let cases = [
@@ -104,14 +103,6 @@ async fn refusals_from_the_head_do_not_wait_for_the_body() {
             401,
             r#""code":"malformed_auth""#,
             refused(JackAuthenticationRefusal::Malformed),
-        ),
-        (
-            "POST",
-            unknown,
-            20,
-            401,
-            r#"{"error":{"code":"unknown_key","message":"unknown key"}}"#,
-            refused(JackAuthenticationRefusal::UnknownKey),
         ),
         (
             "POST",
@@ -207,6 +198,196 @@ async fn chunked_bodies_are_limited_and_checked_while_they_arrive() {
     assert_status(&reply, 400);
     server.wait_for_event(JackServerEvent::RequestRefused).await;
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_and_inactive_keys_share_the_bounded_body_refusal() {
+    let mut limits = required_limits();
+    limits.max_body_bytes = 256;
+    limits.max_buffered_bytes = 256;
+    limits.max_buffered_bytes_per_address = Some(256);
+    let server = start_server_options(
+        [29; 32],
+        limits,
+        JackEncryption::Optional,
+        None,
+        Control {
+            inactive: true,
+            ..Control::default()
+        },
+    )
+    .await;
+
+    let body = TOOL_CALL;
+    let unknown_auth = auth_line(&encode_b64url(&[9; 32]), wall_seconds());
+    let inactive_auth = unproven_auth(&*server.signer);
+    let unknown_head = expect_continue_head(&unknown_auth, body);
+    let inactive_head = expect_continue_head(&inactive_auth, body);
+
+    let unknown = expect_continue_exchange(server.addr, &unknown_head, body).await;
+    let inactive = expect_continue_exchange(server.addr, &inactive_head, body).await;
+    assert_eq!(
+        response_without_date(&unknown),
+        response_without_date(&inactive)
+    );
+    assert!(
+        unknown.contains("www-authenticate: Jack-Auth\r\n"),
+        "{unknown}"
+    );
+    assert!(
+        unknown.contains("content-type: application/json\r\n"),
+        "{unknown}"
+    );
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 0);
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server
+        .wait_for_events(
+            JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::UnknownKey),
+            2,
+        )
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn inactive_key_always_gets_unknown_key_and_only_valid_signature_is_reported() {
+    let mut limits = required_limits();
+    limits.max_body_bytes = 256;
+    limits.max_buffered_bytes = 256;
+    limits.max_buffered_bytes_per_address = Some(256);
+    let server = start_server_options(
+        [30; 32],
+        limits,
+        JackEncryption::Optional,
+        None,
+        Control {
+            inactive: true,
+            ..Control::default()
+        },
+    )
+    .await;
+
+    let valid = raw_exchange(server.addr, signed_request(&*server.signer, TOOL_CALL)).await;
+    assert_status(&valid, 401);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 1);
+    let expected = response_body(&valid);
+    assert!(expected.contains("unknown_key"));
+
+    let inactive_head = unproven_auth(&*server.signer);
+    let invalid = raw_exchange(
+        server.addr,
+        request_head(
+            "POST",
+            &format!("{inactive_head}Content-Length: {}\r\n", TOOL_CALL.len()),
+        ) + TOOL_CALL,
+    )
+    .await;
+    assert_status(&invalid, 401);
+    assert_eq!(response_body(&invalid), expected);
+    let unknown_auth = auth_line(&encode_b64url(&[9; 32]), wall_seconds());
+    let unknown = raw_exchange(
+        server.addr,
+        request_head(
+            "POST",
+            &format!("{unknown_auth}Content-Length: {}\r\n", TOOL_CALL.len()),
+        ) + TOOL_CALL,
+    )
+    .await;
+    assert_eq!(response_body(&unknown), expected);
+    assert!(unknown.starts_with("HTTP/1.1 401"), "{unknown}");
+
+    let inactive_oversized = raw_exchange(
+        server.addr,
+        request_head("POST", &format!("{inactive_head}Content-Length: 257\r\n")),
+    )
+    .await;
+    assert_status(&inactive_oversized, 401);
+    assert_eq!(response_body(&inactive_oversized), expected);
+
+    let unknown_oversized = raw_exchange(
+        server.addr,
+        request_head("POST", &format!("{unknown_auth}Content-Length: 257\r\n")),
+    )
+    .await;
+    assert_status(&unknown_oversized, 401);
+    assert_eq!(response_body(&unknown_oversized), expected);
+
+    let inactive_chunked_oversized = raw_exchange(
+        server.addr,
+        format!(
+            "{}101\r\n{}\r\n0\r\n\r\n",
+            request_head(
+                "POST",
+                &format!("{inactive_head}Transfer-Encoding: chunked\r\n"),
+            ),
+            "a".repeat(257)
+        ),
+    )
+    .await;
+    assert_status(&inactive_chunked_oversized, 401);
+    assert_eq!(response_body(&inactive_chunked_oversized), expected);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 1);
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn inactive_key_buffer_admission_failure_is_the_unknown_key_response() {
+    let mut limits = required_limits();
+    limits.max_body_bytes = 1024;
+    limits.max_buffered_bytes = 1024;
+    limits.max_buffered_bytes_per_address = Some(1024);
+    let max_body_bytes = limits.max_body_bytes;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = start_server_options(
+        [32; 32],
+        limits,
+        JackEncryption::Optional,
+        None,
+        Control {
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+            inactive: true,
+            ..Control::default()
+        },
+    )
+    .await;
+
+    let mut active_body = TOOL_CALL.to_owned();
+    active_body.push_str(&" ".repeat(max_body_bytes - active_body.len()));
+    let active_signer = bob();
+    let addr = server.addr;
+    let active = tokio::spawn(async move {
+        raw_exchange(addr, signed_request(&*active_signer, &active_body)).await
+    });
+    wait_for_notify(&entered).await;
+
+    let unknown = raw_exchange(
+        server.addr,
+        request_head(
+            "POST",
+            &format!(
+                "{}Content-Length: 1\r\n",
+                auth_line(&encode_b64url(&[9; 32]), wall_seconds())
+            ),
+        ) + " ",
+    )
+    .await;
+    assert!(unknown.starts_with("HTTP/1.1 401"), "{unknown}");
+    let inactive_head = unproven_auth(&*server.signer);
+    let inactive = raw_exchange(
+        server.addr,
+        request_head("POST", &format!("{inactive_head}Content-Length: 1\r\n")) + " ",
+    )
+    .await;
+    assert_status(&inactive, 401);
+    assert_eq!(response_body(&inactive), response_body(&unknown));
+    release.notify_one();
+    assert_status(&active.await.unwrap(), 200);
+    assert_eq!(server.inactive_verified.load(Ordering::SeqCst), 0);
+    assert_eq!(server.calls.load(Ordering::SeqCst), 1);
     server.stop().await;
 }
 

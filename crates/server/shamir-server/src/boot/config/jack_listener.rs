@@ -50,7 +50,8 @@ pub struct JackListenerConfig {
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// Encrypted sessions one user may have; one more ends the oldest, so give
-    /// each process of a user its own. At most 4096. Default 8.
+    /// each process of a user its own. Strictly below the listener-wide total
+    /// of 4096. Default 8.
     #[serde(default = "default_max_sessions_per_user")]
     pub max_sessions_per_user: usize,
     /// Requests of one key that may run at once; one more is refused before it
@@ -219,7 +220,7 @@ fn validate_bounds(config: &JackListenerConfig) -> Result<(), ConfigError> {
         (
             "max_sessions_per_user",
             config.max_sessions_per_user,
-            1..=transport.max_sessions_total,
+            1..=transport.max_sessions_total - 1,
         ),
         (
             "max_requests_per_key",
@@ -230,6 +231,11 @@ fn validate_bounds(config: &JackListenerConfig) -> Result<(), ConfigError> {
     for (name, value, allowed) in limits {
         if !allowed.contains(&value) {
             let (least, most) = (allowed.start(), allowed.end());
+            if name == "max_sessions_per_user" {
+                return Err(refused(format_args!(
+                    "{name} must be in {least}..={most} (strictly below the JACK total session limit)"
+                )));
+            }
             return Err(refused(format_args!("{name} must be in {least}..={most}")));
         }
     }

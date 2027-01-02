@@ -117,7 +117,7 @@ tests:
           - labels: '{alertname="ShamirReplicationIdentityMismatch"}'
             value: 1
 
-  - name: one event of a counter is enough, conflicts are not errors
+  - name: one event of a counter is enough, conflicts are not errors; JACK check before pending
     interval: 1m
     input_series:
       - series: 'up{job="shamir-db",instance="a"}'
@@ -126,15 +126,44 @@ tests:
         values: '0x10 1x30'
       - series: 'shamir_visibility_pending_total{instance="a",reason="timeout"}'
         values: '0x10 1x30'
+      - series: 'shamir_jack_connections_total{result="auth_unknown_key"}'
+        values: '0x9 1x30'
+      - series: 'shamir_jack_connections_total{result="auth_encryption_session"}'
+        values: '0x9 5x30'
+      - series: 'shamir_jack_connections_total{result="auth_unavailable"}'
+        values: '0x9 5x30'
       - series: 'shamir_query_errors_total{instance="a",db="app",repo="main",code="tx_conflict"}'
         values: '0+5x40'
     promql_expr_test:
+      - expr: ALERTS{alertname="ShamirJackAuthenticationRefused",alertstate="firing"}
+        eval_time: 9m
+        exp_samples: []
+      - expr: sum by (alertname,alertstate,result,severity) (ALERTS{alertname="ShamirJackAuthenticationRefused",alertstate="pending"})
+        eval_time: 10m
+        exp_samples:
+          - labels: '{alertname="ShamirJackAuthenticationRefused",alertstate="pending",result="auth_unknown_key",severity="warning"}'
+            value: 1
+      - expr: sum by (alertname,alertstate,result,severity) (ALERTS{alertname="ShamirJackAuthenticationRefused",alertstate="firing"})
+        eval_time: 11m
+        exp_samples:
+          - labels: '{alertname="ShamirJackAuthenticationRefused",alertstate="firing",result="auth_unknown_key",severity="warning"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertname="ShamirJackAuthenticationRefused",alertstate="firing"})
+        eval_time: 11m
+        exp_samples:
+          - labels: '{alertname="ShamirJackAuthenticationRefused"}'
+            value: 1
+      - expr: sum by (alertname,alertstate,result,severity) (ALERTS{alertname="ShamirJackAuthenticationRefused",alertstate="firing",result=~"auth_encryption_session|auth_unavailable"})
+        eval_time: 11m
+        exp_samples: []
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 15m
         exp_samples:
           - labels: '{alertname="ShamirWalSyncErrors"}'
             value: 1
           - labels: '{alertname="ShamirVisibilityPendingTimeout"}'
+            value: 1
+          - labels: '{alertname="ShamirJackAuthenticationRefused"}'
             value: 1
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 35m

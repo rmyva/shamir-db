@@ -1,11 +1,15 @@
 //! The reply to a request that was carried out.
 
+use std::fmt::{Arguments, Write};
+
 use shamir_types::types::value::QueryValue;
 
 use super::refusal::{is_refusal, refusal, NamedReplyError};
+#[cfg(feature = "testsupport")]
+use super::rewrite::rewrite;
 use super::value::value;
 use super::NamedResult;
-use crate::json::{parse, Place};
+use crate::json::{clip, parse, Place};
 use crate::{NamedError, NamedErrorKind};
 
 /// A reply that says the request was carried out. A refusal is the error of
@@ -39,6 +43,18 @@ impl NamedReply {
         }
         require_commits(kind, &reply)?;
         Ok(Self(reply))
+    }
+
+    /// TEST-ONLY: the reply as named text again.
+    #[cfg(feature = "testsupport")]
+    #[doc(hidden)]
+    pub fn rewritten(&self) -> Result<String, NamedError> {
+        rewrite(&self.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_value(&self) -> &QueryValue {
+        &self.0
     }
 
     /// What the reply is, such as `batch`, `tx_opened` or `cursor_page`.
@@ -94,7 +110,7 @@ fn require_commits(kind: &str, reply: &QueryValue) -> Result<(), NamedError> {
         require_commit(transaction, "$.response.transaction")?;
     }
     match response.get("results") {
-        Some(results) => require_receipts(results, "$.response.results"),
+        Some(results) => require_receipts(results, &mut "$.response.results".to_owned()),
         None => Ok(()),
     }
 }
@@ -111,27 +127,42 @@ fn require_commit(transaction: &QueryValue, at: &str) -> Result<(), NamedError> 
     ))
 }
 
-/// The receipts of the operations of one body, and of the bodies they ran.
-fn require_receipts(results: &QueryValue, at: &str) -> Result<(), NamedError> {
+/// The receipts of the operations of one body, and of the bodies they ran. `at`
+/// grows and is cut back: a copy of it per result would cost the length of an
+/// alias times the number of results under it.
+fn require_receipts(results: &QueryValue, at: &mut String) -> Result<(), NamedError> {
     for (alias, result) in results.as_object().into_iter().flatten() {
-        let at = format!("{at}[{alias:?}]");
+        let start = at.len();
+        push_step(at, format_args!("[{:?}]", clip(alias)));
         if let Some(receipt) = result.get("receipt") {
-            require_commit(receipt, &format!("{at}.receipt"))?;
+            let end = at.len();
+            at.push_str(".receipt");
+            require_commit(receipt, at)?;
+            at.truncate(end);
         }
-        let at = format!("{at}.value");
+        at.push_str(".value");
         match result.get("value") {
             Some(QueryValue::List(turns)) => {
                 for (turn, results) in turns.iter().enumerate() {
                     if is_body(results) {
-                        require_receipts(results, &format!("{at}[{turn}]"))?;
+                        let end = at.len();
+                        push_step(at, format_args!("[{turn}]"));
+                        require_receipts(results, at)?;
+                        at.truncate(end);
                     }
                 }
             }
-            Some(results) if is_body(results) => require_receipts(results, &at)?,
+            Some(results) if is_body(results) => require_receipts(results, at)?,
             _ => {}
         }
+        at.truncate(start);
     }
     Ok(())
+}
+
+fn push_step(at: &mut String, step: Arguments<'_>) {
+    // Writing into a `String` does not fail.
+    let _ = at.write_fmt(step);
 }
 
 /// Whether a `value` holds results. The reply does not say so, a function can

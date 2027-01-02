@@ -174,6 +174,14 @@ impl From<SessionRefusal> for Refusal {
                 WireFaultCode::ServerBusy,
                 "this key sends requests faster than it may; wait a second",
             ),
+            SessionRefusal::KeyOpeningRateLimited => Self::not_now(
+                WireFaultCode::ServerBusy,
+                "this key reached its limit of 2 openings per second; wait a second",
+            ),
+            SessionRefusal::SubnetRateLimited => Self::not_now(
+                WireFaultCode::ServerBusy,
+                "this network reached its limit of 50 openings per second; wait a second",
+            ),
             SessionRefusal::Unavailable => Self::not_now(
                 WireFaultCode::Internal,
                 "the server could not open a session",
@@ -185,10 +193,10 @@ impl From<SessionRefusal> for Refusal {
 /// The named refusal of a request the server never got. Its code alone may leave
 /// open whether something ran before it; here nothing did.
 pub(in crate::engine::server::jack) fn not_applied(named: Vec<u8>) -> Vec<u8> {
-    let Ok(mut reply) = serde_json::from_slice::<Value>(&named) else {
+    let Ok(Value::Object(mut reply)) = serde_json::from_slice(&named) else {
         return named;
     };
-    reply["outcome"] = Outcome::NotApplied.as_str().into();
+    reply.insert("outcome".to_owned(), Outcome::NotApplied.as_str().into());
     serde_json::to_vec(&reply).unwrap_or(named)
 }
 

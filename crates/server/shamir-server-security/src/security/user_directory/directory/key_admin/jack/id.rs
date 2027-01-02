@@ -30,7 +30,7 @@ pub enum JackKeyLookup {
     /// More than one account currently has a key with this identifier.
     Ambiguous {
         /// Stable identifiers of every matching account, in byte order.
-        user_ids: Vec<[u8; 16]>,
+        user_ids: Arc<[[u8; 16]]>,
     },
 }
 
@@ -38,27 +38,22 @@ pub enum JackKeyLookup {
 /// but it is no proof: ask [`JackKeyLookup`] before anything is done for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JackKeyRecall {
-    /// No account has an active key with this identifier.
+    /// No current account key record has this identifier.
     Absent,
-    /// Exactly one account has.
+    /// Exactly one account has a current key record.
     One {
         /// Ed25519 public key.
         public_key: [u8; 32],
         /// Name of the account.
         user_name: Arc<str>,
+        /// Whether the current directory record is active.
+        active: bool,
+        /// Number of accounts with a retained revocation for this key (zero when active).
+        revoked_accounts: usize,
     },
-    /// More than one account has.
+    /// More than one active account has a current key record.
     Ambiguous {
-        /// Names of these accounts.
-        user_names: Vec<Arc<str>>,
+        /// Names of these active accounts.
+        user_names: Arc<[Arc<str>]>,
     },
-}
-
-/// One active account/key pair stored in the in-memory index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct JackKeyMatch {
-    pub(crate) user_id: [u8; 16],
-    pub(crate) kid: String,
-    pub(crate) public_key: [u8; 32],
-    pub(crate) credential_epoch: u64,
 }

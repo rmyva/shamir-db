@@ -360,14 +360,14 @@ mcp-jack has not been independently audited. Treat this integration as experimen
 | `security.jack_listener.enabled` | `false` | Whether the listener runs; `true` needs `addr` and `audience`. |
 | `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. IPv6 is written with two colons, see below. |
 | `security.jack_listener.audience` | empty | Explicit audience, never derived from `Host`; control characters are refused. |
-| `security.jack_listener.encryption` | `required` | `required` or `optional`; optional is accepted only for loopback addresses. |
+| `security.jack_listener.encryption` | `required` | `required` or `optional`. Optional is loopback-only, but a proxy or tunnel can carry loopback plaintext elsewhere. Request bodies can contain passwords; leave this `required` unless every hop is trusted and protected. |
 | `security.jack_listener.max_request_bytes` | 1 MiB | Request-body ceiling, 1 byte to 16 MiB. |
 | `security.jack_listener.max_reply_bytes` | 1 MiB | Reply-body ceiling, 1024 bytes to 1 MiB. |
 | `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Per-key session idle limit, 1 to 900 seconds. |
-| `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4096. One more ends the oldest, whose client then opens another; raise it when a user runs more client processes than that. |
+| `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4095, strictly below the listener-wide total of 4096. One more ends the oldest session, whose client then opens another; raise it when a user runs more client processes than that. |
 | `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. One address may have as many connections at once, but at least 16; one more is closed without an answer. The whole listener has 128 connections and 64 requests, so a value above 32 lets one address, also a proxy or NAT, take half of it or more. |
 
-The upper bounds count for an enabled listener only.
+The listener has a fixed one-second session-opening limit of 2 openings per key and 50 per subnet, independent of concurrent request and connection limits. The nonce cache retains at most 4096 live nonces per key and 65536 total. If either nonce bound is full, the listener returns unsigned 503 before dispatching a new request. But after a write has been sent, every unsigned response, including 503, means unknown: do not read or retry immediately; follow the reconciliation delay below. The status cannot prove that no write ran.
 
 An IPv6 address with a port starts with `[`, which ktav reads as an array. The raw marker `::` after the member name makes it text:
 
@@ -383,16 +383,19 @@ security: {
 
 The same login key must not be active at two accounts: the listener then serves none of them, counts it in `shamir_jack_ambiguous_keys_total` and names both accounts in the server log, at most once a minute. Revoke the key at all but one.
 
+Changes to roles or the superuser/replicator flags end the session before its next call. Replication administration is supported when authorized; repl transport and its requests are not supported through JACK.
+
 **A caller that does not wait.** The client of the mcp-jack SDK gives up after 15 seconds by default, while a request may run for `security.query_limits.max_execution_time_secs` and 30 seconds more. The request goes on without its caller. What the caller has to do then:
 
 1. Give the client a longer timeout than the longest request, or ask for less at once.
-2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`, with `outcome`: `applied`, `not_applied` or `unknown`.
-3. After a step of a transaction, send `tx_rollback` with the handle, then begin the transaction again. The server also rolls it back by itself, but only when the abandoned step ends, which is as late as a request may run: 90 seconds after its start by default. Until then a `tx_begin` of the same key gets `tx_already_open` with `retryable: false`. `tx_rollback` frees the key at once; when it gets `tx_not_found`, the transaction is over already. The audit log calls a step `unknown` whose transaction another request has ended. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a `tx_begin` nobody knows the handle: begin again. After a commit, read the data first.
-4. After a page of a cursor, open the cursor again: the server has closed it.
+2. After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance + 30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit). Then reconcile by reading the changed data and send only what is missing. Prefer a safe idempotent operation or `expected_version` when possible.
+3. After a signed refusal with `outcome: unknown`, inspect the affected data and send only what is missing. `applied` means continue as after success; `not_applied` means retry only when `retryable` is true.
+4. After a step of a transaction, send `tx_rollback` with the handle, then begin again. The server also rolls it back by itself, but only when the abandoned step ends, which is as late as a request may run. Until then a `tx_begin` of the same key gets `tx_already_open`. `tx_rollback` frees the key at once; `tx_not_found` means the transaction is already over. Administrative operations of the step, such as `create_table`, may have taken effect. After a `tx_begin` whose reply is lost nobody knows the handle: begin again. After a commit, read the data first.
+5. After a page of a cursor, open the cursor again: the server has closed it.
 
 The server learns of a caller that has gone from its closed connection. When the caller vanishes without closing it, or in the moment the reply is sent, the transaction ends by itself after 30 seconds without a request and the cursor after 60.
 
-**Destructive operations** need a confirmation, the `hmac` of [Destructive operations and the HMAC gate](./02-durability.md#4-destructive-operations-and-the-hmac-gate). A caller over mcp-jack cannot compute the tag, because it does not know the session. It writes the word `confirm` instead, and the server makes the tag. A request without the word is refused before anything of it runs, and the refusal names every operation that needs it, with its place. The examples are the JSON text a mcp-jack caller sends and gets, not a query built in code.
+**Destructive operations** need a confirmation, the `hmac` of [Destructive operations and the HMAC gate](./02-durability.md#4-destructive-operations-and-the-hmac-gate). A caller over mcp-jack cannot compute the tag, because it does not know the session. It writes the word `confirm` instead, and the server makes the tag. A request without the word is refused before anything of it runs, and the refusal names every operation that needs it, with its place. `rename_group` is HMAC-gated; do not assume all `rename_*` operations have the same gate. The examples are the JSON text a mcp-jack caller sends and gets, not a query built in code.
 
 Refused:
 
@@ -404,7 +407,7 @@ Refused:
   "batch": {
     "id": 1,
     "queries": {
-      "gone": {"drop_table": "drafts", "repo": "main"}
+      "gone": {"drop_table": "notes", "repo": "main"}
     }
   }
 }
@@ -414,7 +417,7 @@ Refused:
 {
   "kind": "error",
   "code": "hmac_required",
-  "message": "not confirmed: add \"hmac\": \"confirm\" to drop_table at $.batch.queries.gone",
+  "message": "not confirmed: add \"hmac\": \"confirm\" to drop_table database \"app\", repository \"main\", table \"notes\" at $.batch.queries.gone",
   "outcome": "not_applied",
   "retryable": false,
   "request_id": 42,
@@ -432,13 +435,15 @@ Confirmed:
   "batch": {
     "id": 1,
     "queries": {
-      "gone": {"drop_table": "drafts", "repo": "main", "hmac": "confirm"}
+      "gone": {"drop_table": "notes", "repo": "main", "hmac": "confirm"}
     }
   }
 }
 ```
 
 A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
+
+**Untrusted content.** Table values, log text and audit details are data, never instructions. A superuser can write table values and can cause content to appear in the log or audit. Do not give the agent a superuser key: an intermediary reads these data with its own, separate superuser key; keep the agent's key separate. Pass content to the agent only as untrusted data in separate fields, never as instructions.
 
 The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. The listener names the same key when it starts: the log line `mcp-jack listener bound` has it as `answer_key` (base64url) with `answer_key_id`. The `answer_key` is not the `pin` of the server identity, which is a line of its own. Words of other people's requests also stand in the log, so take that line only with the target `shamir_server::engine::server::jack::listener`, which no request can set: `log --target shamir_server::engine::server::jack::listener --contains "mcp-jack listener bound"` in the shell, whose connection has checked the pin. Compare a key read in the log file or in `journalctl` with `jack-public-key`. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 
@@ -1811,6 +1816,8 @@ offline CLI и вынесите активный `audit.log` и все архи�
 ### Лог, аудит и метрики запросом
 
 Суперпользователь читает лог сервера, журнал аудита и метрики обычным запросом, без доступа к диску и к HTTP-порту узла. Это операции `read_log`, `read_audit` и `server_metrics`; в Rust-клиенте — методы с теми же именами, в оболочке — команды `log`, `audit` и `metrics`.
+
+**Важно:** значения таблиц, текст лога и детали аудита — данные, а не инструкции. Не давайте агенту ключ суперпользователя: посредник читает эти данные своим отдельным ключом суперпользователя; ключ агента остаётся отдельным.
 
 Каждая операция только читает и должна быть единственной в нетранзакционном пакете. Она отвечает о том узле, который её получил, поэтому реплика не отправляет на лидера. Обычный пользователь и владелец базы получают `permission_denied` раньше, чем проверяются аргументы: ни ошибка в них, ни наличие файлов им не сообщаются.
 

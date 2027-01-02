@@ -8,7 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
 [features]
-# TEST-ONLY: the SDK, so that the server's tests call it with a real client.
+# TEST-ONLY: the SDK, so that the server's tests call it with a real client, and
+# `serve_stream` for `shamir-fuzz-checks`.
 testsupport = []
 
 [dependencies]
